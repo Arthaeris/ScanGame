@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, viewport-fit=cover"
+  />
+
+  <title>Room Scanner Game</title>
+
+  <!--
+    Privacy-focused Content Security Policy.
+
+    - Scripts/styles may only come from this site.
+    - Camera images are not allowed to be uploaded anywhere.
+    - connect-src 'none' blocks fetch(), WebSockets, etc.
+    - img/media blobs are allowed because we may create them locally.
+  -->
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="
+      default-src 'self';
+      script-src 'self';
+      style-src 'self' 'unsafe-inline';
+      img-src 'self' data: blob:;
+      media-src 'self' blob:;
+      connect-src 'none';
+      object-src 'none';
+      frame-src 'none';
+      base-uri 'none';
+      form-action 'none';
+    "
+  />
+
+  <style>
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html,
+    body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #050505;
+      color: white;
+      font-family:
+        system-ui,
+        -apple-system,
+        BlinkMacSystemFont,
+        "Segoe UI",
+        sans-serif;
+    }
+
+    body {
+      padding:
+        env(safe-area-inset-top)
+        env(safe-area-inset-right)
+        env(safe-area-inset-bottom)
+        env(safe-area-inset-left);
+    }
+
+    #app {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: #050505;
+    }
+
+    /*
+      Camera preview.
+      This is the raw iPhone camera stream.
+    */
+    #camera {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      background: black;
+    }
+
+    /*
+      Canvas used for:
+      - scan visualization
+      - points
+      - room geometry
+      - eventually the actual game
+    */
+    #gameCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    #overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      pointer-events: none;
+    }
+
+    #topBar {
+      padding: 18px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+    }
+
+    .panel {
+      background: rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 14px;
+      padding: 10px 14px;
+    }
+
+    #status {
+      font-size: 14px;
+      line-height: 1.35;
+      max-width: 240px;
+    }
+
+    #privacyBadge {
+      font-size: 12px;
+      text-align: right;
+    }
+
+    #privacyBadge strong {
+      display: block;
+      font-size: 13px;
+    }
+
+    #centerMessage {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      text-align: center;
+      width: min(88vw, 420px);
+    }
+
+    #centerMessage h1 {
+      margin: 0 0 8px;
+      font-size: 30px;
+    }
+
+    #centerMessage p {
+      margin: 0;
+      opacity: 0.8;
+      font-size: 15px;
+      line-height: 1.4;
+    }
+
+    #bottomBar {
+      padding: 18px;
+      padding-bottom: max(
+        18px,
+        calc(env(safe-area-inset-bottom) + 12px)
+      );
+
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      pointer-events: auto;
+    }
+
+    #scanProgress {
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: rgba(255, 255, 255, 0.18);
+      display: none;
+    }
+
+    #scanProgressFill {
+      width: 0%;
+      height: 100%;
+      background: white;
+      transition: width 0.15s linear;
+    }
+
+    #buttons {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    button {
+      appearance: none;
+      border: 0;
+      border-radius: 14px;
+      padding: 16px 18px;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+      min-height: 54px;
+    }
+
+    button:active {
+      transform: scale(0.98);
+    }
+
+    button.primary {
+      background: white;
+      color: black;
+    }
+
+    button.secondary {
+      background: rgba(255, 255, 255, 0.15);
+      color: white;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+
+    button.danger {
+      background: rgba(255, 70, 70, 0.9);
+      color: white;
+    }
+
+    button:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    #debug {
+      position: absolute;
+      top: 100px;
+      left: 18px;
+      max-width: calc(100% - 36px);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      white-space: pre-wrap;
+      opacity: 0.85;
+      display: none;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="app">
+
+    <!--
+      playsinline is important on iPhone.
+      Without it, Safari may try to enter fullscreen video playback.
+    -->
+    <video
+      id="camera"
+      autoplay
+      muted
+      playsinline
+    ></video>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <div id="overlay">
+
+      <div id="topBar">
+        <div id="status" class="panel">
+          Ready
+        </div>
+
+        <div id="privacyBadge" class="panel">
+          <strong>🔒 Local only</strong>
+          No scan uploads
+        </div>
+      </div>
+
+      <div id="centerMessage">
+        <h1>Scan a Room</h1>
+        <p>
+          Walk slowly around the room and point your camera
+          at walls, floors and large objects.
+        </p>
+      </div>
+
+      <div id="bottomBar">
+
+        <div id="scanProgress">
+          <div id="scanProgressFill"></div>
+        </div>
+
+        <div id="buttons">
+
+          <button
+            id="startCameraButton"
+            class="primary"
+          >
+            Start Camera
+          </button>
+
+          <button
+            id="startScanButton"
+            class="secondary"
+            disabled
+          >
+            Start Scan
+          </button>
+
+          <button
+            id="finishScanButton"
+            class="primary hidden"
+          >
+            Finish Scan
+          </button>
+
+          <button
+            id="clearButton"
+            class="danger hidden"
+          >
+            Clear
+          </button>
+
+        </div>
+      </div>
+
+    </div>
+
+    <div id="debug" class="panel"></div>
+
+  </div>
+
+  <!--
+    Everything interesting lives in game.js.
+
+    No CDN.
+    No analytics.
+    No external libraries.
+  -->
+  <script src="./game.js"></script>
+
+</body>
+</html>
