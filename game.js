@@ -2,49 +2,65 @@
 
 /*
   ==============================================================
-  LOCAL ROOM SCANNER + FIRST PERSON GAME
+  LOCAL ROOM SCANNER + TEXTURED FIRST-PERSON GAME
   ==============================================================
 
-  Files:
+  Requires only:
+
       index.html
       game.js
 
-  No external libraries.
-  No fetch().
-  No WebSockets.
-  No uploads.
-  No CDN.
+  NO external libraries.
+  NO uploads.
+  NO fetch().
+  NO WebSocket.
+  NO analytics.
 
-  Pipeline:
+  Everything captured during scanning remains in browser memory.
 
-      iPhone camera
-          ↓
-      grayscale frames
-          ↓
-      feature detection
-          ↓
-      multi-frame block matching
-          ↓
-      approximate optical flow / parallax
-          ↓
-      rough radial depth map
-          ↓
-      simplified room boundary
-          ↓
-      raycast first-person renderer
-          ↓
-      left joystick  = move
-      right joystick = look
+  WHAT THIS VERSION DOES
+  ----------------------
 
-  IMPORTANT:
+  CAMERA
+    ↓
+  low-resolution frames
+    ↓
+  ┌────────────────────────────────────┐
+  │ feature tracking                   │
+  │ approximate visual parallax        │
+  │ horizontal room shape              │
+  │ approximate vertical geometry      │
+  │ ceiling-height variation           │
+  │ local downscaled keyframes         │
+  │ panoramic appearance accumulation  │
+  │ color estimation                   │
+  │ brightness / lighting estimation   │
+  └────────────────────────────────────┘
+    ↓
+  FINISH SCAN
+    ↓
+  CAMERA HARDWARE STOPPED
+    ↓
+  local playable room
+    ↓
+  left joystick  = movement
+  right joystick = looking
 
-  This is NOT true LiDAR and NOT full SLAM.
+  IMPORTANT
+  ---------
 
-  Safari currently does not expose the iPhone's LiDAR map to a normal
-  webpage, so depth below is inferred approximately from visual motion.
+  This is still monocular visual reconstruction.
 
-  It is intentionally designed to make a PLAYABLE room approximation,
-  rather than an architecturally accurate scan.
+  Safari does not give a normal webpage direct access to the
+  iPhone LiDAR reconstruction, so geometry is approximate.
+
+  The goal here is:
+
+      recognizable + playable
+
+  rather than:
+
+      architectural / survey-grade accuracy
 */
 
 
@@ -85,15 +101,21 @@ const centerMessage =
 const debug =
   document.querySelector("#debug");
 
+const buttonsContainer =
+  document.querySelector("#buttons");
+
 
 const ctx =
-  canvas.getContext("2d", {
-    alpha: true
-  });
+  canvas.getContext(
+    "2d",
+    {
+      alpha: true
+    }
+  );
 
 
 // ==============================================================
-// CONSTANTS
+// BASIC CONSTANTS
 // ==============================================================
 
 const TAU =
@@ -103,52 +125,211 @@ const DEG =
   Math.PI / 180;
 
 
+// ==============================================================
+// COMPUTER VISION RESOLUTION
+// ==============================================================
+
 /*
-  Camera processing resolution.
+  Feature tracking resolution.
 
-  Deliberately low.
-
-  Computer vision becomes dramatically more expensive as resolution
-  increases.
+  Deliberately low because we're doing everything in JavaScript
+  on the phone.
 */
 
-const CV_WIDTH = 128;
-const CV_HEIGHT = 96;
+const CV_WIDTH = 144;
+const CV_HEIGHT = 108;
 
 
 /*
-  Number of angular slices around the player.
+  Tiny keyframes.
 
-  180 means each bin represents approximately 2 degrees.
+  These are NOT full camera photos.
+
+  96 × 72 × RGBA ≈ 27 KB each.
+
+  Even 32 keyframes are still below ~1 MB of raw pixel data.
+*/
+
+const KEYFRAME_WIDTH = 96;
+const KEYFRAME_HEIGHT = 72;
+
+const MAX_KEYFRAMES = 32;
+
+const KEYFRAME_INTERVAL = 800;
+
+
+// ==============================================================
+// PANORAMA / APPEARANCE ATLAS
+// ==============================================================
+
+/*
+  We build a tiny spherical-ish appearance map.
+
+  Horizontal = yaw around the user.
+  Vertical   = looking down → looking up.
+
+  180 × 72 is intentionally tiny.
+
+  The game later samples this instead of needing to keep
+  full-resolution images.
+*/
+
+const ATLAS_WIDTH = 180;
+const ATLAS_HEIGHT = 72;
+
+const atlasR =
+  new Float32Array(
+    ATLAS_WIDTH *
+    ATLAS_HEIGHT
+  );
+
+const atlasG =
+  new Float32Array(
+    ATLAS_WIDTH *
+    ATLAS_HEIGHT
+  );
+
+const atlasB =
+  new Float32Array(
+    ATLAS_WIDTH *
+    ATLAS_HEIGHT
+  );
+
+const atlasWeight =
+  new Float32Array(
+    ATLAS_WIDTH *
+    ATLAS_HEIGHT
+  );
+
+
+// ==============================================================
+// ROOM GEOMETRY
+// ==============================================================
+
+/*
+  Horizontal angular slices.
+
+  180 = one bin every 2 degrees.
 */
 
 const MAP_BINS = 180;
 
 
 /*
-  We don't know real metric scale from monocular vision.
-
-  These values define the "game-world" interpretation.
+  Approximate wall distance around the player.
 */
 
-const MIN_WALL_DISTANCE = 1.4;
-const MAX_WALL_DISTANCE = 7.0;
-const DEFAULT_WALL_DISTANCE = 4.0;
+const wallDepth =
+  new Float32Array(
+    MAP_BINS
+  );
+
+const wallConfidence =
+  new Float32Array(
+    MAP_BINS
+  );
 
 
 /*
-  Gameplay
+  Approximate ceiling height for each direction.
+
+  This allows things such as:
+
+       __________
+      /          \
+     /            \
+
+  to appear as varying ceiling silhouettes rather than having
+  one constant ceiling height everywhere.
 */
+
+const ceilingHeight =
+  new Float32Array(
+    MAP_BINS
+  );
+
+const ceilingConfidence =
+  new Float32Array(
+    MAP_BINS
+  );
+
+
+/*
+  Floor estimates.
+
+  Usually these should converge near zero.
+*/
+
+const floorHeight =
+  new Float32Array(
+    MAP_BINS
+  );
+
+const floorConfidence =
+  new Float32Array(
+    MAP_BINS
+  );
+
+
+const scannedAngles =
+  new Uint8Array(
+    MAP_BINS
+  );
+
+
+// ==============================================================
+// APPROXIMATE SCALE
+// ==============================================================
+
+const EYE_HEIGHT = 1.62;
+
+const DEFAULT_CEILING_HEIGHT = 2.55;
+
+const MIN_CEILING_HEIGHT = 1.75;
+const MAX_CEILING_HEIGHT = 5.0;
+
+const MIN_WALL_DISTANCE = 1.2;
+const MAX_WALL_DISTANCE = 8.0;
+
+const DEFAULT_WALL_DISTANCE = 4.0;
+
+
+// ==============================================================
+// CAMERA FOV ESTIMATES
+// ==============================================================
+
+/*
+  Exact camera intrinsics aren't exposed through getUserMedia().
+
+  These values are intentionally approximate.
+*/
+
+const CAMERA_HFOV =
+  68 * DEG;
+
+const CAMERA_VFOV =
+  52 * DEG;
+
+
+// ==============================================================
+// GAME CONSTANTS
+// ==============================================================
 
 const PLAYER_RADIUS = 0.22;
 
-const MOVE_SPEED = 2.1;
+const MOVE_SPEED = 2.15;
 
-const TURN_SPEED = 2.1;
+const TURN_SPEED = 2.25;
 
-const FOV = 72 * DEG;
+const GAME_HFOV =
+  72 * DEG;
+
+const GAME_VFOV =
+  55 * DEG;
 
 const MAX_RAY_DISTANCE = 12;
+
+const RAY_STEP = 0.04;
 
 
 // ==============================================================
@@ -163,15 +344,29 @@ let playing = false;
 
 let animationFrame = null;
 
-let lastTime =
+let lastFrameTime =
   performance.now();
 
 let lastCVTime = 0;
 
+let lastKeyframeTime = 0;
+
+let playButton = null;
+
+let scanBaseYaw = 0;
+let scanBasePitch = 0;
+
 
 /*
-  Device orientation.
+  Captured tiny local keyframes.
 */
+
+const keyframes = [];
+
+
+// ==============================================================
+// DEVICE ORIENTATION
+// ==============================================================
 
 const orientation = {
 
@@ -184,14 +379,9 @@ const orientation = {
 };
 
 
-/*
-  Device acceleration.
-
-  We DON'T integrate this into position because phone accelerometers
-  drift too badly for useful indoor positioning without proper SLAM.
-
-  We still use it to estimate whether the device is moving.
-*/
+// ==============================================================
+// DEVICE MOTION
+// ==============================================================
 
 const motion = {
 
@@ -205,73 +395,13 @@ const motion = {
 
 
 // ==============================================================
-// CAMERA VISION BUFFERS
-// ==============================================================
-
-const cvCanvas =
-  document.createElement("canvas");
-
-cvCanvas.width =
-  CV_WIDTH;
-
-cvCanvas.height =
-  CV_HEIGHT;
-
-
-const cvCtx =
-  cvCanvas.getContext(
-    "2d",
-    {
-      willReadFrequently: true
-    }
-  );
-
-
-let previousGray = null;
-
-let currentGray = null;
-
-let previousFeatures = [];
-
-
-/*
-  Tracked points used for visualization.
-*/
-
-let trackedPoints = [];
-
-
-/*
-  Radial room scan.
-
-  Each bin holds our best estimate for the wall distance in that
-  direction.
-
-  Infinity means "not scanned yet".
-*/
-
-const radialDepth =
-  new Float32Array(MAP_BINS);
-
-const radialConfidence =
-  new Float32Array(MAP_BINS);
-
-
-/*
-  Number of angular sectors we've actually looked toward.
-*/
-
-const scannedAngles =
-  new Uint8Array(MAP_BINS);
-
-
-// ==============================================================
 // PLAYER
 // ==============================================================
 
 const player = {
 
   x: 0,
+
   z: 0,
 
   yaw: 0,
@@ -282,7 +412,7 @@ const player = {
 
 
 // ==============================================================
-// JOYSTICK STATE
+// JOYSTICKS
 // ==============================================================
 
 const moveStick = {
@@ -307,8 +437,83 @@ const lookStick = {
 };
 
 
+let joystickLayer = null;
+
+
 // ==============================================================
-// UTILITY
+// LIGHTING ANALYSIS
+// ==============================================================
+
+const lighting = {
+
+  averageBrightness: 0.5,
+
+  brightestYaw: 0,
+
+  brightestValue: 0.5,
+
+  warmth: 0
+
+};
+
+
+// ==============================================================
+// VISION BUFFERS
+// ==============================================================
+
+const cvCanvas =
+  document.createElement(
+    "canvas"
+  );
+
+cvCanvas.width =
+  CV_WIDTH;
+
+cvCanvas.height =
+  CV_HEIGHT;
+
+
+const cvCtx =
+  cvCanvas.getContext(
+    "2d",
+    {
+      willReadFrequently: true
+    }
+  );
+
+
+const keyframeCanvas =
+  document.createElement(
+    "canvas"
+  );
+
+keyframeCanvas.width =
+  KEYFRAME_WIDTH;
+
+keyframeCanvas.height =
+  KEYFRAME_HEIGHT;
+
+
+const keyframeCtx =
+  keyframeCanvas.getContext(
+    "2d",
+    {
+      willReadFrequently: true
+    }
+  );
+
+
+let previousGray = null;
+
+let currentGray = null;
+
+let previousFeatures = [];
+
+let trackedPoints = [];
+
+
+// ==============================================================
+// HELPERS
 // ==============================================================
 
 function clamp(
@@ -335,16 +540,23 @@ function lerp(
 
   return (
     a +
-    (b - a) * t
+    (
+      b - a
+    ) * t
   );
 }
 
 
-function normalizeAngle(angle) {
+function normalizeAngle(
+  angle
+) {
 
   angle %= TAU;
 
-  if (angle < 0) {
+  if (
+    angle < 0
+  ) {
+
     angle += TAU;
   }
 
@@ -352,40 +564,24 @@ function normalizeAngle(angle) {
 }
 
 
-function angleDifference(
-  a,
-  b
+function angleToBin(
+  angle
 ) {
 
-  let d =
-    normalizeAngle(a) -
-    normalizeAngle(b);
-
-  if (d > Math.PI) {
-    d -= TAU;
-  }
-
-  if (d < -Math.PI) {
-    d += TAU;
-  }
-
-  return d;
-}
-
-
-function angleToBin(angle) {
-
-  angle =
-    normalizeAngle(angle);
-
-  return Math.floor(
-    angle / TAU *
+  return (
+    Math.floor(
+      normalizeAngle(angle) /
+      TAU *
+      MAP_BINS
+    ) %
     MAP_BINS
-  ) % MAP_BINS;
+  );
 }
 
 
-function binToAngle(bin) {
+function binToAngle(
+  bin
+) {
 
   return (
     bin /
@@ -395,18 +591,141 @@ function binToAngle(bin) {
 }
 
 
-function setStatus(text) {
+function setStatus(
+  message
+) {
 
   status.textContent =
-    text;
+    message;
+}
+
+
+function median(
+  values
+) {
+
+  if (
+    values.length === 0
+  ) {
+
+    return 0;
+  }
+
+
+  values.sort(
+    (
+      a,
+      b
+    ) => a - b
+  );
+
+
+  return values[
+    Math.floor(
+      values.length /
+      2
+    )
+  ];
 }
 
 
 // ==============================================================
-// INITIAL ROOM MAP
+// ORIENTATION HELPERS
 // ==============================================================
 
-function resetMap() {
+/*
+  alpha is treated as yaw.
+
+  beta handling on mobile isn't perfect because browser orientation
+  conventions vary.
+
+  We therefore use RELATIVE pitch from the moment scanning starts.
+
+  The assumption is:
+
+      phone roughly facing forward
+      when Start Scan is tapped
+
+  Looking upward/downward after that creates relative pitch.
+*/
+
+function currentYaw() {
+
+  if (
+    !orientation.available
+  ) {
+
+    return 0;
+  }
+
+
+  return normalizeAngle(
+    orientation.alpha *
+    DEG
+  );
+}
+
+
+function currentRelativePitch() {
+
+  if (
+    !orientation.available
+  ) {
+
+    return 0;
+  }
+
+
+  let difference =
+    (
+      orientation.beta -
+      scanBasePitch
+    ) *
+    DEG;
+
+
+  /*
+    Keep it sane.
+
+    We don't need to distinguish the phone being completely upside down.
+  */
+
+  return clamp(
+    difference,
+    -80 * DEG,
+    80 * DEG
+  );
+}
+
+
+// ==============================================================
+// RESET ROOM DATA
+// ==============================================================
+
+function resetRoom() {
+
+  keyframes.length =
+    0;
+
+
+  previousGray =
+    null;
+
+  currentGray =
+    null;
+
+  previousFeatures =
+    [];
+
+  trackedPoints =
+    [];
+
+
+  atlasR.fill(0);
+  atlasG.fill(0);
+  atlasB.fill(0);
+  atlasWeight.fill(0);
+
 
   for (
     let i = 0;
@@ -414,19 +733,47 @@ function resetMap() {
     i++
   ) {
 
-    radialDepth[i] =
+    wallDepth[i] =
       Infinity;
 
-    radialConfidence[i] =
+    wallConfidence[i] =
       0;
+
+
+    ceilingHeight[i] =
+      NaN;
+
+    ceilingConfidence[i] =
+      0;
+
+
+    floorHeight[i] =
+      NaN;
+
+    floorConfidence[i] =
+      0;
+
 
     scannedAngles[i] =
       0;
   }
+
+
+  lighting.averageBrightness =
+    0.5;
+
+  lighting.brightestYaw =
+    0;
+
+  lighting.brightestValue =
+    0.5;
+
+  lighting.warmth =
+    0;
 }
 
 
-resetMap();
+resetRoom();
 
 
 // ==============================================================
@@ -441,27 +788,33 @@ function resizeCanvas() {
       2
     );
 
-  const w =
+
+  const width =
     window.innerWidth;
 
-  const h =
+  const height =
     window.innerHeight;
+
 
   canvas.width =
     Math.round(
-      w * dpr
+      width *
+      dpr
     );
 
   canvas.height =
     Math.round(
-      h * dpr
+      height *
+      dpr
     );
 
+
   canvas.style.width =
-    `${w}px`;
+    `${width}px`;
 
   canvas.style.height =
-    `${h}px`;
+    `${height}px`;
+
 
   ctx.setTransform(
     dpr,
@@ -479,99 +832,8 @@ window.addEventListener(
   resizeCanvas
 );
 
+
 resizeCanvas();
-
-
-// ==============================================================
-// CAMERA
-// ==============================================================
-
-async function startCamera() {
-
-  try {
-
-    setStatus(
-      "Requesting camera…"
-    );
-
-    await requestMotionPermission();
-
-
-    cameraStream =
-      await navigator.mediaDevices
-        .getUserMedia({
-
-          audio: false,
-
-          video: {
-
-            facingMode: {
-              ideal: "environment"
-            },
-
-            width: {
-              ideal: 1920
-            },
-
-            height: {
-              ideal: 1080
-            }
-
-          }
-
-        });
-
-
-    video.srcObject =
-      cameraStream;
-
-    await video.play();
-
-
-    startCameraButton
-      .classList
-      .add("hidden");
-
-    startScanButton.disabled =
-      false;
-
-
-    centerMessage.innerHTML =
-      `
-      <h1>Ready</h1>
-      <p>
-        Tap Start Scan, then slowly rotate and walk around the room.
-        Look toward every wall.
-      </p>
-      `;
-
-
-    setStatus(
-      "Camera ready — processing stays on this device."
-    );
-
-
-    startMainLoop();
-
-  }
-
-  catch (error) {
-
-    console.error(error);
-
-    setStatus(
-      "Could not start camera."
-    );
-
-    centerMessage.innerHTML =
-      `
-      <h1>Camera unavailable</h1>
-      <p>
-        Give Safari camera permission and reload the page.
-      </p>
-      `;
-  }
-}
 
 
 // ==============================================================
@@ -583,8 +845,11 @@ async function requestMotionPermission() {
   try {
 
     if (
-      typeof DeviceOrientationEvent !== "undefined" &&
-      typeof DeviceOrientationEvent.requestPermission === "function"
+      typeof DeviceOrientationEvent !==
+        "undefined" &&
+      typeof DeviceOrientationEvent
+        .requestPermission ===
+        "function"
     ) {
 
       await DeviceOrientationEvent
@@ -593,8 +858,11 @@ async function requestMotionPermission() {
 
 
     if (
-      typeof DeviceMotionEvent !== "undefined" &&
-      typeof DeviceMotionEvent.requestPermission === "function"
+      typeof DeviceMotionEvent !==
+        "undefined" &&
+      typeof DeviceMotionEvent
+        .requestPermission ===
+        "function"
     ) {
 
       await DeviceMotionEvent
@@ -603,10 +871,12 @@ async function requestMotionPermission() {
 
   }
 
-  catch (error) {
+  catch (
+    error
+  ) {
 
     console.warn(
-      "Motion permission unavailable:",
+      "Motion/orientation permission unavailable:",
       error
     );
   }
@@ -643,9 +913,14 @@ window.addEventListener(
     const a =
       event.acceleration;
 
-    if (!a) {
+
+    if (
+      !a
+    ) {
+
       return;
     }
+
 
     motion.x =
       a.x || 0;
@@ -656,25 +931,192 @@ window.addEventListener(
     motion.z =
       a.z || 0;
 
+
     motion.magnitude =
       Math.sqrt(
-        motion.x * motion.x +
-        motion.y * motion.y +
-        motion.z * motion.z
+        motion.x *
+        motion.x +
+
+        motion.y *
+        motion.y +
+
+        motion.z *
+        motion.z
       );
   }
 );
 
 
 // ==============================================================
-// START SCANNING
+// START CAMERA
+// ==============================================================
+
+async function startCamera() {
+
+  try {
+
+    setStatus(
+      "Requesting camera…"
+    );
+
+
+    await requestMotionPermission();
+
+
+    cameraStream =
+      await navigator.mediaDevices
+        .getUserMedia({
+
+          audio: false,
+
+          video: {
+
+            facingMode: {
+              ideal:
+                "environment"
+            },
+
+            width: {
+              ideal:
+                1920
+            },
+
+            height: {
+              ideal:
+                1080
+            }
+
+          }
+
+        });
+
+
+    video.srcObject =
+      cameraStream;
+
+
+    await video.play();
+
+
+    video.style.display =
+      "block";
+
+
+    startCameraButton
+      .classList
+      .add(
+        "hidden"
+      );
+
+
+    startScanButton.disabled =
+      false;
+
+
+    centerMessage.innerHTML =
+      `
+      <h1>Ready</h1>
+      <p>
+        Start scanning, then slowly look around the room.
+        Look at the floor, walls and ceiling too.
+      </p>
+      `;
+
+
+    setStatus(
+      "Camera ready — everything stays local."
+    );
+
+
+    startMainLoop();
+
+  }
+
+  catch (
+    error
+  ) {
+
+    console.error(
+      error
+    );
+
+
+    setStatus(
+      "Could not start camera."
+    );
+
+
+    centerMessage.innerHTML =
+      `
+      <h1>Camera unavailable</h1>
+      <p>
+        Allow camera access in Safari and reload the page.
+      </p>
+      `;
+  }
+}
+
+
+// ==============================================================
+// FULL CAMERA SHUTDOWN
+// ==============================================================
+
+function stopCameraCompletely() {
+
+  if (
+    cameraStream
+  ) {
+
+    for (
+      const track of
+      cameraStream.getTracks()
+    ) {
+
+      track.stop();
+    }
+  }
+
+
+  cameraStream =
+    null;
+
+
+  video.pause();
+
+  video.srcObject =
+    null;
+
+  video.removeAttribute(
+    "src"
+  );
+
+  video.load();
+
+  video.style.display =
+    "none";
+
+
+  console.info(
+    "Camera MediaStream fully stopped."
+  );
+}
+
+
+// ==============================================================
+// START SCAN
 // ==============================================================
 
 function startScan() {
 
-  if (!cameraStream) {
+  if (
+    !cameraStream
+  ) {
+
     return;
   }
+
+
+  resetRoom();
 
 
   scanning =
@@ -684,42 +1126,61 @@ function startScan() {
     false;
 
 
-  previousGray =
-    null;
+  scanBaseYaw =
+    currentYaw();
 
-  previousFeatures =
-    [];
-
-  trackedPoints =
-    [];
+  scanBasePitch =
+    orientation.beta || 0;
 
 
-  resetMap();
+  lastCVTime =
+    0;
+
+  lastKeyframeTime =
+    0;
 
 
   startScanButton
     .classList
-    .add("hidden");
+    .add(
+      "hidden"
+    );
+
 
   finishScanButton
     .classList
-    .remove("hidden");
+    .remove(
+      "hidden"
+    );
+
 
   clearButton
     .classList
-    .remove("hidden");
+    .remove(
+      "hidden"
+    );
 
 
   progress.style.display =
     "block";
 
 
+  progressFill.style.width =
+    "0%";
+
+
+  centerMessage.classList
+    .remove(
+      "hidden"
+    );
+
+
   centerMessage.innerHTML =
     `
     <h1>Scanning</h1>
     <p>
-      Move slowly. Look at walls, corners and furniture.
-      Turning around the full room gives the best result.
+      Walk slowly. Look at every wall, then tilt toward the
+      floor and ceiling. Sideways movement helps estimate depth.
     </p>
     `;
 
@@ -731,29 +1192,66 @@ function startScan() {
 
 
 // ==============================================================
-// FINISH SCANNING
+// FINISH SCAN
 // ==============================================================
 
 function finishScan() {
+
+  if (
+    !scanning
+  ) {
+
+    return;
+  }
+
 
   scanning =
     false;
 
 
-  finalizeRoomMap();
+  /*
+    IMPORTANT:
+
+    Stop camera hardware FIRST.
+
+    Geometry processing after this point only uses local data
+    already captured into memory.
+  */
+
+  stopCameraCompletely();
+
+
+  setStatus(
+    "Camera OFF — building room locally…"
+  );
+
+
+  finalizeRoomGeometry();
+
+  finalizeAppearanceAtlas();
+
+  analyzeLighting();
 
 
   finishScanButton
     .classList
-    .add("hidden");
+    .add(
+      "hidden"
+    );
 
 
   startScanButton
     .classList
-    .add("hidden");
+    .add(
+      "hidden"
+    );
 
 
-  createPlayButton();
+  clearButton
+    .classList
+    .remove(
+      "hidden"
+    );
 
 
   progress.style.display =
@@ -764,329 +1262,21 @@ function finishScan() {
     `
     <h1>Room Built</h1>
     <p>
-      The scan has been converted into simplified game geometry.
+      Camera stopped. Colors, lighting and approximate geometry
+      were generated from the local scan.
     </p>
     `;
 
 
+  createPlayButton();
+
+
   setStatus(
-    "Scan complete — ready to play."
+    `Camera OFF — ${keyframes.length} tiny local keyframes retained`
   );
 
 
   drawMapPreview();
-}
-
-
-// ==============================================================
-// MAP COMPLETION
-// ==============================================================
-
-function finalizeRoomMap() {
-
-  /*
-    Fill unobserved angular bins using neighboring measurements.
-
-    The goal isn't scientific reconstruction.
-
-    The goal is to create a closed playable environment.
-  */
-
-
-  let measured =
-    0;
-
-
-  for (
-    let i = 0;
-    i < MAP_BINS;
-    i++
-  ) {
-
-    if (
-      Number.isFinite(
-        radialDepth[i]
-      )
-    ) {
-
-      measured++;
-    }
-  }
-
-
-  /*
-    If visual tracking failed almost completely,
-    create a default room instead of leaving the user
-    with nothing playable.
-  */
-
-  if (measured < 12) {
-
-    createFallbackRoom();
-
-    return;
-  }
-
-
-  const copy =
-    new Float32Array(
-      radialDepth
-    );
-
-
-  for (
-    let i = 0;
-    i < MAP_BINS;
-    i++
-  ) {
-
-    if (
-      Number.isFinite(
-        copy[i]
-      )
-    ) {
-
-      continue;
-    }
-
-
-    let leftDistance =
-      null;
-
-    let rightDistance =
-      null;
-
-
-    for (
-      let d = 1;
-      d < MAP_BINS / 2;
-      d++
-    ) {
-
-      const left =
-        (
-          i - d +
-          MAP_BINS
-        ) % MAP_BINS;
-
-      if (
-        Number.isFinite(
-          copy[left]
-        )
-      ) {
-
-        leftDistance = {
-          distance: copy[left],
-          steps: d
-        };
-
-        break;
-      }
-    }
-
-
-    for (
-      let d = 1;
-      d < MAP_BINS / 2;
-      d++
-    ) {
-
-      const right =
-        (
-          i + d
-        ) % MAP_BINS;
-
-      if (
-        Number.isFinite(
-          copy[right]
-        )
-      ) {
-
-        rightDistance = {
-          distance: copy[right],
-          steps: d
-        };
-
-        break;
-      }
-    }
-
-
-    if (
-      leftDistance &&
-      rightDistance
-    ) {
-
-      const total =
-        leftDistance.steps +
-        rightDistance.steps;
-
-      const t =
-        leftDistance.steps /
-        total;
-
-      radialDepth[i] =
-        lerp(
-          leftDistance.distance,
-          rightDistance.distance,
-          t
-        );
-    }
-
-    else {
-
-      radialDepth[i] =
-        DEFAULT_WALL_DISTANCE;
-    }
-  }
-
-
-  /*
-    Smooth the boundary.
-
-    Raw monocular parallax is extremely noisy.
-  */
-
-  for (
-    let pass = 0;
-    pass < 5;
-    pass++
-  ) {
-
-    const smoothed =
-      new Float32Array(
-        MAP_BINS
-      );
-
-
-    for (
-      let i = 0;
-      i < MAP_BINS;
-      i++
-    ) {
-
-      const a =
-        radialDepth[
-          (
-            i - 2 +
-            MAP_BINS
-          ) % MAP_BINS
-        ];
-
-      const b =
-        radialDepth[
-          (
-            i - 1 +
-            MAP_BINS
-          ) % MAP_BINS
-        ];
-
-      const c =
-        radialDepth[i];
-
-      const d =
-        radialDepth[
-          (
-            i + 1
-          ) % MAP_BINS
-        ];
-
-      const e =
-        radialDepth[
-          (
-            i + 2
-          ) % MAP_BINS
-        ];
-
-
-      smoothed[i] =
-        (
-          a +
-          b * 2 +
-          c * 3 +
-          d * 2 +
-          e
-        ) / 9;
-    }
-
-
-    radialDepth.set(
-      smoothed
-    );
-  }
-
-
-  /*
-    Ensure minimum playable space.
-  */
-
-  for (
-    let i = 0;
-    i < MAP_BINS;
-    i++
-  ) {
-
-    radialDepth[i] =
-      clamp(
-        radialDepth[i],
-        1.5,
-        MAX_WALL_DISTANCE
-      );
-  }
-}
-
-
-// ==============================================================
-// FALLBACK ROOM
-// ==============================================================
-
-function createFallbackRoom() {
-
-  /*
-    Creates a slightly irregular room instead of a perfect circle.
-  */
-
-  for (
-    let i = 0;
-    i < MAP_BINS;
-    i++
-  ) {
-
-    const a =
-      binToAngle(i);
-
-    const xScale =
-      Math.abs(
-        Math.cos(a)
-      );
-
-    const zScale =
-      Math.abs(
-        Math.sin(a)
-      );
-
-
-    const dx =
-      3.4 /
-      Math.max(
-        xScale,
-        0.001
-      );
-
-    const dz =
-      4.2 /
-      Math.max(
-        zScale,
-        0.001
-      );
-
-
-    radialDepth[i] =
-      Math.min(
-        dx,
-        dz
-      );
-  }
 }
 
 
@@ -1123,13 +1313,24 @@ function processCameraFrame() {
     );
 
 
+  /*
+    Add the camera's appearance into our tiny panoramic atlas.
+  */
+
+  accumulateAppearance(
+    image
+  );
+
+
   currentGray =
     imageToGray(
       image.data
     );
 
 
-  if (!previousGray) {
+  if (
+    !previousGray
+  ) {
 
     previousGray =
       currentGray;
@@ -1155,7 +1356,7 @@ function processCameraFrame() {
     tracks;
 
 
-  updateRoomFromTracks(
+  updateGeometryFromTracks(
     tracks
   );
 
@@ -1163,13 +1364,6 @@ function processCameraFrame() {
   previousGray =
     currentGray;
 
-
-  /*
-    Detect new features every frame.
-
-    This is simpler and more stable for our tiny resolution than
-    trying to keep every track alive indefinitely.
-  */
 
   previousFeatures =
     detectFeatures(
@@ -1179,10 +1373,93 @@ function processCameraFrame() {
 
 
 // ==============================================================
+// KEYFRAME CAPTURE
+// ==============================================================
+
+function captureKeyframe(
+  now
+) {
+
+  if (
+    keyframes.length >=
+    MAX_KEYFRAMES
+  ) {
+
+    return;
+  }
+
+
+  if (
+    now -
+    lastKeyframeTime <
+    KEYFRAME_INTERVAL
+  ) {
+
+    return;
+  }
+
+
+  if (
+    video.readyState <
+    HTMLMediaElement.HAVE_CURRENT_DATA
+  ) {
+
+    return;
+  }
+
+
+  keyframeCtx.drawImage(
+    video,
+    0,
+    0,
+    KEYFRAME_WIDTH,
+    KEYFRAME_HEIGHT
+  );
+
+
+  const image =
+    keyframeCtx.getImageData(
+      0,
+      0,
+      KEYFRAME_WIDTH,
+      KEYFRAME_HEIGHT
+    );
+
+
+  keyframes.push({
+
+    yaw:
+      currentYaw(),
+
+    pitch:
+      currentRelativePitch(),
+
+    width:
+      KEYFRAME_WIDTH,
+
+    height:
+      KEYFRAME_HEIGHT,
+
+    pixels:
+      new Uint8ClampedArray(
+        image.data
+      )
+
+  });
+
+
+  lastKeyframeTime =
+    now;
+}
+
+
+// ==============================================================
 // RGB -> GRAYSCALE
 // ==============================================================
 
-function imageToGray(data) {
+function imageToGray(
+  data
+) {
 
   const gray =
     new Uint8Array(
@@ -1199,9 +1476,14 @@ function imageToGray(data) {
 
     gray[i] =
       (
-        data[p] * 77 +
-        data[p + 1] * 150 +
-        data[p + 2] * 29
+        data[p] *
+        77 +
+
+        data[p + 1] *
+        150 +
+
+        data[p + 2] *
+        29
       ) >> 8;
   }
 
@@ -1211,16 +1493,22 @@ function imageToGray(data) {
 
 
 // ==============================================================
-// FEATURE DETECTION
+// FEATURE DETECTOR
 // ==============================================================
 
-function detectFeatures(gray) {
+function detectFeatures(
+  gray
+) {
 
-  const features = [];
+  const features =
+    [];
 
-  const margin = 7;
 
-  const step = 4;
+  const margin =
+    7;
+
+  const step =
+    4;
 
 
   for (
@@ -1236,42 +1524,63 @@ function detectFeatures(gray) {
     ) {
 
       const i =
-        y * CV_WIDTH +
+        y *
+        CV_WIDTH +
         x;
 
 
       const gx =
-        gray[i + 1] -
-        gray[i - 1];
+        gray[
+          i + 1
+        ] -
+        gray[
+          i - 1
+        ];
+
 
       const gy =
-        gray[i + CV_WIDTH] -
-        gray[i - CV_WIDTH];
+        gray[
+          i + CV_WIDTH
+        ] -
+        gray[
+          i - CV_WIDTH
+        ];
 
 
-      const g1 =
-        Math.abs(gx);
+      const absX =
+        Math.abs(
+          gx
+        );
 
-      const g2 =
-        Math.abs(gy);
+      const absY =
+        Math.abs(
+          gy
+        );
 
 
       /*
-        Corners have meaningful gradient in both directions.
+        Prefer corner-like areas with useful detail
+        in both directions.
       */
 
       const score =
         Math.min(
-          g1,
-          g2
+          absX,
+          absY
         ) +
+
         (
-          g1 +
-          g2
-        ) * 0.3;
+          absX +
+          absY
+        ) *
+        0.32;
 
 
-      if (score < 28) {
+      if (
+        score <
+        27
+      ) {
+
         continue;
       }
 
@@ -1297,21 +1606,15 @@ function detectFeatures(gray) {
   );
 
 
-  /*
-    Keep only the strongest points.
-
-    CPU budget matters on mobile.
-  */
-
   return features.slice(
     0,
-    90
+    100
   );
 }
 
 
 // ==============================================================
-// BLOCK MATCHING TRACKER
+// BLOCK-MATCH FEATURE TRACKING
 // ==============================================================
 
 function trackFeatures(
@@ -1320,12 +1623,15 @@ function trackFeatures(
   features
 ) {
 
-  const tracks = [];
+  const tracks =
+    [];
 
 
-  const patchRadius = 2;
+  const patchRadius =
+    2;
 
-  const searchRadius = 5;
+  const searchRadius =
+    5;
 
 
   for (
@@ -1354,20 +1660,29 @@ function trackFeatures(
         dx++
       ) {
 
-        const tx =
+        const targetX =
           feature.x +
           dx;
 
-        const ty =
+        const targetY =
           feature.y +
           dy;
 
 
         if (
-          tx < patchRadius ||
-          ty < patchRadius ||
-          tx >= CV_WIDTH - patchRadius ||
-          ty >= CV_HEIGHT - patchRadius
+          targetX <
+          patchRadius ||
+
+          targetY <
+          patchRadius ||
+
+          targetX >=
+          CV_WIDTH -
+          patchRadius ||
+
+          targetY >=
+          CV_HEIGHT -
+          patchRadius
         ) {
 
           continue;
@@ -1392,21 +1707,27 @@ function trackFeatures(
 
             const oldIndex =
               (
-                feature.y + py
+                feature.y +
+                py
               ) *
               CV_WIDTH +
+
               (
-                feature.x + px
+                feature.x +
+                px
               );
 
 
             const newIndex =
               (
-                ty + py
+                targetY +
+                py
               ) *
               CV_WIDTH +
+
               (
-                tx + px
+                targetX +
+                px
               );
 
 
@@ -1432,18 +1753,14 @@ function trackFeatures(
             difference;
 
           bestX =
-            tx;
+            targetX;
 
           bestY =
-            ty;
+            targetY;
         }
       }
     }
 
-
-    /*
-      Reject bad matches.
-    */
 
     if (
       bestScore >
@@ -1465,11 +1782,17 @@ function trackFeatures(
 
     tracks.push({
 
-      x0: feature.x,
-      y0: feature.y,
+      x0:
+        feature.x,
 
-      x1: bestX,
-      y1: bestY,
+      y0:
+        feature.y,
+
+      x1:
+        bestX,
+
+      y1:
+        bestY,
 
       dx,
       dy,
@@ -1492,84 +1815,64 @@ function trackFeatures(
 
 
 // ==============================================================
-// DEPTH / ROOM ESTIMATION
+// GEOMETRY ESTIMATION
 // ==============================================================
 
-function updateRoomFromTracks(
+function updateGeometryFromTracks(
   tracks
 ) {
 
-  if (
-    tracks.length < 5
-  ) {
+  markViewingDirection();
 
-    markViewingDirection();
+
+  if (
+    tracks.length <
+    5
+  ) {
 
     return;
   }
 
 
   /*
-    Estimate dominant camera rotation as median optical flow.
+    Median motion ≈ global image motion caused mostly by
+    camera rotation.
 
-    Subtracting global flow leaves something closer to parallax.
-
-    It's crude, but significantly better than treating all pixel
-    movement as depth.
+    Residual motion ≈ rough parallax evidence.
   */
 
-  const dxs =
-    tracks
-      .map(t => t.dx)
-      .sort(
-        (
-          a,
-          b
-        ) => a - b
-      );
+  const dxValues =
+    tracks.map(
+      track =>
+        track.dx
+    );
 
-  const dys =
-    tracks
-      .map(t => t.dy)
-      .sort(
-        (
-          a,
-          b
-        ) => a - b
-      );
+
+  const dyValues =
+    tracks.map(
+      track =>
+        track.dy
+    );
 
 
   const medianDX =
-    dxs[
-      Math.floor(
-        dxs.length / 2
-      )
-    ];
+    median(
+      dxValues
+    );
+
 
   const medianDY =
-    dys[
-      Math.floor(
-        dys.length / 2
-      )
-    ];
+    median(
+      dyValues
+    );
 
 
   const phoneYaw =
-    orientation.available
-      ? orientation.alpha * DEG
-      : 0;
+    currentYaw();
 
 
-  /*
-    Approximate horizontal camera FOV.
-
-    Typical iPhone wide camera is somewhere around this region.
-
-    Exact intrinsics aren't exposed here.
-  */
-
-  const cameraHFOV =
-    68 * DEG;
+  const phonePitch =
+    currentRelativePitch();
 
 
   for (
@@ -1589,17 +1892,15 @@ function updateRoomFromTracks(
       Math.sqrt(
         residualX *
         residualX +
+
         residualY *
         residualY
       );
 
 
-    /*
-      No useful parallax = weak depth evidence.
-    */
-
     if (
-      parallax < 0.15
+      parallax <
+      0.12
     ) {
 
       continue;
@@ -1610,54 +1911,78 @@ function updateRoomFromTracks(
       (
         track.x1 /
         CV_WIDTH
-      ) - 0.5;
+      ) -
+      0.5;
+
+
+    const normalizedY =
+      (
+        track.y1 /
+        CV_HEIGHT
+      ) -
+      0.5;
+
+
+    const localYaw =
+      normalizedX *
+      CAMERA_HFOV;
 
 
     /*
-      Horizontal angle relative to phone camera.
+      Screen Y grows downward.
+
+      Negative normalized Y therefore means looking upward.
     */
 
-    const localAngle =
-      normalizedX *
-      cameraHFOV;
+    const localPitch =
+      -normalizedY *
+      CAMERA_VFOV;
 
 
-    const worldAngle =
+    const worldYaw =
       normalizeAngle(
         phoneYaw +
-        localAngle
+        localYaw
+      );
+
+
+    const worldPitch =
+      clamp(
+        phonePitch +
+        localPitch,
+        -85 * DEG,
+        85 * DEG
       );
 
 
     /*
-      Monocular visual depth heuristic.
+      Relative monocular depth.
 
-      More parallax implies nearer geometry.
-
-      This is relative depth, NOT meters.
+      Stronger parallax → likely nearer.
     */
 
     let distance =
-      5.8 /
+      6.1 /
       (
-        0.8 +
+        0.78 +
         parallax
       );
 
 
     /*
-      Slightly bias low-motion scans outward.
+      Pure rotation produces very weak real depth.
 
-      When the phone is basically rotating in place, there is very little
-      genuine translational parallax.
+      When translational device acceleration is tiny,
+      be conservative.
     */
 
     if (
-      motion.magnitude < 0.12
+      motion.magnitude <
+      0.10
     ) {
 
       distance +=
-        1.0;
+        0.75;
     }
 
 
@@ -1671,154 +1996,1943 @@ function updateRoomFromTracks(
 
     const bin =
       angleToBin(
-        worldAngle
+        worldYaw
       );
 
 
     /*
-      Nearby bins also receive evidence.
+      Convert angular observation into an approximate
+      vertical world coordinate.
     */
 
-    for (
-      let offset = -2;
-      offset <= 2;
-      offset++
+    const observedY =
+      EYE_HEIGHT +
+      Math.tan(
+        worldPitch
+      ) *
+      distance;
+
+
+    /*
+      Near-horizontal observations contribute mostly
+      to wall depth.
+    */
+
+    if (
+      Math.abs(
+        worldPitch
+      ) <
+      24 * DEG
     ) {
 
-      const target =
-        (
-          bin +
-          offset +
-          MAP_BINS
-        ) %
-        MAP_BINS;
+      integrateWallDepth(
+        bin,
+        distance,
+        parallax
+      );
+    }
 
 
-      const confidence =
-        1 /
-        (
-          1 +
-          Math.abs(offset)
-        );
+    /*
+      Upward-looking points give possible ceiling samples.
+
+      We require them to be comfortably above eye height.
+    */
+
+    if (
+      worldPitch >
+      11 * DEG &&
+      observedY >
+      EYE_HEIGHT +
+      0.25
+    ) {
+
+      integrateCeilingHeight(
+        bin,
+        observedY,
+        parallax
+      );
+    }
 
 
-      if (
-        !Number.isFinite(
-          radialDepth[target]
-        )
-      ) {
+    /*
+      Downward-looking points give possible floor samples.
+    */
 
-        radialDepth[target] =
-          distance;
+    if (
+      worldPitch <
+      -12 * DEG &&
+      observedY <
+      EYE_HEIGHT -
+      0.45
+    ) {
 
-        radialConfidence[target] =
-          confidence;
-      }
-
-      else {
-
-        /*
-          Weighted low-pass filter.
-
-          This prevents one noisy optical-flow estimate from completely
-          changing a wall.
-        */
-
-        const old =
-          radialDepth[target];
-
-        const blend =
-          0.06 *
-          confidence;
-
-
-        radialDepth[target] =
-          lerp(
-            old,
-            distance,
-            blend
-          );
-
-
-        radialConfidence[target] =
-          Math.min(
-            1,
-            radialConfidence[target] +
-            0.015 *
-            confidence
-          );
-      }
-
-
-      scannedAngles[target] =
-        1;
+      integrateFloorHeight(
+        bin,
+        observedY,
+        parallax
+      );
     }
   }
-
-
-  markViewingDirection();
 }
 
 
 // ==============================================================
-// COVERAGE
+// WALL DEPTH INTEGRATION
+// ==============================================================
+
+function integrateWallDepth(
+  bin,
+  distance,
+  strength
+) {
+
+  for (
+    let offset = -2;
+    offset <= 2;
+    offset++
+  ) {
+
+    const target =
+      (
+        bin +
+        offset +
+        MAP_BINS
+      ) %
+      MAP_BINS;
+
+
+    const neighborhoodWeight =
+      1 /
+      (
+        1 +
+        Math.abs(
+          offset
+        )
+      );
+
+
+    const confidence =
+      clamp(
+        strength /
+        4,
+        0.05,
+        1
+      ) *
+      neighborhoodWeight;
+
+
+    if (
+      !Number.isFinite(
+        wallDepth[
+          target
+        ]
+      )
+    ) {
+
+      wallDepth[target] =
+        distance;
+    }
+
+    else {
+
+      const blend =
+        0.045 +
+        confidence *
+        0.075;
+
+
+      wallDepth[target] =
+        lerp(
+          wallDepth[target],
+          distance,
+          blend
+        );
+    }
+
+
+    wallConfidence[target] =
+      clamp(
+        wallConfidence[target] +
+        confidence *
+        0.025,
+        0,
+        1
+      );
+  }
+}
+
+
+// ==============================================================
+// CEILING INTEGRATION
+// ==============================================================
+
+function integrateCeilingHeight(
+  bin,
+  height,
+  strength
+) {
+
+  height =
+    clamp(
+      height,
+      MIN_CEILING_HEIGHT,
+      MAX_CEILING_HEIGHT
+    );
+
+
+  for (
+    let offset = -3;
+    offset <= 3;
+    offset++
+  ) {
+
+    const target =
+      (
+        bin +
+        offset +
+        MAP_BINS
+      ) %
+      MAP_BINS;
+
+
+    const weight =
+      1 /
+      (
+        1 +
+        Math.abs(
+          offset
+        )
+      );
+
+
+    const confidence =
+      clamp(
+        strength /
+        5,
+        0.04,
+        0.6
+      ) *
+      weight;
+
+
+    if (
+      !Number.isFinite(
+        ceilingHeight[
+          target
+        ]
+      )
+    ) {
+
+      ceilingHeight[target] =
+        height;
+    }
+
+    else {
+
+      ceilingHeight[target] =
+        lerp(
+          ceilingHeight[target],
+          height,
+          0.04 +
+          confidence *
+          0.06
+        );
+    }
+
+
+    ceilingConfidence[target] =
+      clamp(
+        ceilingConfidence[target] +
+        confidence *
+        0.02,
+        0,
+        1
+      );
+  }
+}
+
+
+// ==============================================================
+// FLOOR INTEGRATION
+// ==============================================================
+
+function integrateFloorHeight(
+  bin,
+  height,
+  strength
+) {
+
+  /*
+    Establish a rough room-relative floor.
+
+    Clamp strongly because monocular depth can otherwise create
+    ridiculous pits.
+  */
+
+  height =
+    clamp(
+      height,
+      -0.7,
+      0.45
+    );
+
+
+  const confidence =
+    clamp(
+      strength /
+      5,
+      0.04,
+      0.6
+    );
+
+
+  if (
+    !Number.isFinite(
+      floorHeight[
+        bin
+      ]
+    )
+  ) {
+
+    floorHeight[bin] =
+      height;
+  }
+
+  else {
+
+    floorHeight[bin] =
+      lerp(
+        floorHeight[bin],
+        height,
+        0.05 +
+        confidence *
+        0.05
+      );
+  }
+
+
+  floorConfidence[bin] =
+    clamp(
+      floorConfidence[bin] +
+      confidence *
+      0.02,
+      0,
+      1
+    );
+}
+
+
+// ==============================================================
+// SCAN COVERAGE
 // ==============================================================
 
 function markViewingDirection() {
 
   const yaw =
-    orientation.available
-      ? orientation.alpha * DEG
-      : 0;
+    currentYaw();
 
 
   const center =
-    angleToBin(yaw);
+    angleToBin(
+      yaw
+    );
 
 
   /*
-    Mark approximately camera FOV.
+    Approximately the camera's horizontal view.
   */
 
-  const halfBins = 18;
+  const halfBins =
+    Math.ceil(
+      CAMERA_HFOV /
+      TAU *
+      MAP_BINS /
+      2
+    );
 
 
   for (
-    let i = -halfBins;
-    i <= halfBins;
-    i++
+    let offset = -halfBins;
+    offset <= halfBins;
+    offset++
   ) {
 
     scannedAngles[
       (
         center +
-        i +
+        offset +
         MAP_BINS
       ) %
       MAP_BINS
-    ] = 1;
+    ] =
+      1;
   }
 }
 
 
 function coveragePercent() {
 
-  let count = 0;
+  let total =
+    0;
 
 
   for (
-    const value of scannedAngles
+    const value of
+    scannedAngles
   ) {
 
-    count +=
+    total +=
       value;
   }
 
 
   return Math.round(
-    count /
+    total /
     MAP_BINS *
     100
+  );
+}
+
+
+// ==============================================================
+// APPEARANCE ATLAS
+// ==============================================================
+
+function accumulateAppearance(
+  image
+) {
+
+  const pixels =
+    image.data;
+
+
+  const phoneYaw =
+    currentYaw();
+
+
+  const phonePitch =
+    currentRelativePitch();
+
+
+  /*
+    Sample every 3 pixels instead of every pixel.
+
+    This is plenty for a deliberately tiny atlas.
+  */
+
+  const step =
+    3;
+
+
+  for (
+    let y = 0;
+    y < CV_HEIGHT;
+    y += step
+  ) {
+
+    const normalizedY =
+      (
+        y /
+        (
+          CV_HEIGHT -
+          1
+        )
+      ) -
+      0.5;
+
+
+    const localPitch =
+      -normalizedY *
+      CAMERA_VFOV;
+
+
+    const worldPitch =
+      clamp(
+        phonePitch +
+        localPitch,
+        -89 * DEG,
+        89 * DEG
+      );
+
+
+    const atlasY =
+      pitchToAtlasY(
+        worldPitch
+      );
+
+
+    for (
+      let x = 0;
+      x < CV_WIDTH;
+      x += step
+    ) {
+
+      const normalizedX =
+        (
+          x /
+          (
+            CV_WIDTH -
+            1
+          )
+        ) -
+        0.5;
+
+
+      const localYaw =
+        normalizedX *
+        CAMERA_HFOV;
+
+
+      const worldYaw =
+        normalizeAngle(
+          phoneYaw +
+          localYaw
+        );
+
+
+      const atlasX =
+        Math.floor(
+          worldYaw /
+          TAU *
+          ATLAS_WIDTH
+        ) %
+        ATLAS_WIDTH;
+
+
+      const atlasIndex =
+        atlasY *
+        ATLAS_WIDTH +
+        atlasX;
+
+
+      const pixelIndex =
+        (
+          y *
+          CV_WIDTH +
+          x
+        ) *
+        4;
+
+
+      const r =
+        pixels[
+          pixelIndex
+        ];
+
+      const g =
+        pixels[
+          pixelIndex +
+          1
+        ];
+
+      const b =
+        pixels[
+          pixelIndex +
+          2
+        ];
+
+
+      /*
+        Weight image center slightly more than edges.
+
+        Camera distortion / exposure tends to be more reliable there.
+      */
+
+      const centerWeight =
+        1 -
+        Math.min(
+          0.65,
+          Math.abs(
+            normalizedX
+          ) *
+          0.55 +
+          Math.abs(
+            normalizedY
+          ) *
+          0.30
+        );
+
+
+      atlasR[
+        atlasIndex
+      ] +=
+        r *
+        centerWeight;
+
+
+      atlasG[
+        atlasIndex
+      ] +=
+        g *
+        centerWeight;
+
+
+      atlasB[
+        atlasIndex
+      ] +=
+        b *
+        centerWeight;
+
+
+      atlasWeight[
+        atlasIndex
+      ] +=
+        centerWeight;
+    }
+  }
+}
+
+
+function pitchToAtlasY(
+  pitch
+) {
+
+  /*
+    Atlas vertical range:
+
+      +90° → row 0
+        0° → middle
+      -90° → last row
+  */
+
+  const normalized =
+    0.5 -
+    pitch /
+    Math.PI;
+
+
+  return clamp(
+    Math.floor(
+      normalized *
+      ATLAS_HEIGHT
+    ),
+    0,
+    ATLAS_HEIGHT -
+    1
+  );
+}
+
+
+// ==============================================================
+// FINALIZE APPEARANCE
+// ==============================================================
+
+function finalizeAppearanceAtlas() {
+
+  /*
+    Fill holes using neighboring pixels.
+
+    Multiple passes let nearby captured colors spread a little into
+    areas we did not directly observe.
+  */
+
+  for (
+    let pass = 0;
+    pass < 6;
+    pass++
+  ) {
+
+    const newR =
+      new Float32Array(
+        atlasR
+      );
+
+    const newG =
+      new Float32Array(
+        atlasG
+      );
+
+    const newB =
+      new Float32Array(
+        atlasB
+      );
+
+    const newWeight =
+      new Float32Array(
+        atlasWeight
+      );
+
+
+    for (
+      let y = 0;
+      y < ATLAS_HEIGHT;
+      y++
+    ) {
+
+      for (
+        let x = 0;
+        x < ATLAS_WIDTH;
+        x++
+      ) {
+
+        const index =
+          y *
+          ATLAS_WIDTH +
+          x;
+
+
+        if (
+          atlasWeight[
+            index
+          ] >
+          0.2
+        ) {
+
+          continue;
+        }
+
+
+        let sumR =
+          0;
+
+        let sumG =
+          0;
+
+        let sumB =
+          0;
+
+        let weight =
+          0;
+
+
+        const neighbors = [
+
+          [-1, 0],
+          [1, 0],
+          [0, -1],
+          [0, 1]
+
+        ];
+
+
+        for (
+          const [
+            dx,
+            dy
+          ] of neighbors
+        ) {
+
+          const nx =
+            (
+              x +
+              dx +
+              ATLAS_WIDTH
+            ) %
+            ATLAS_WIDTH;
+
+
+          const ny =
+            y +
+            dy;
+
+
+          if (
+            ny <
+            0 ||
+            ny >=
+            ATLAS_HEIGHT
+          ) {
+
+            continue;
+          }
+
+
+          const ni =
+            ny *
+            ATLAS_WIDTH +
+            nx;
+
+
+          if (
+            atlasWeight[
+              ni
+            ] <=
+            0
+          ) {
+
+            continue;
+          }
+
+
+          const w =
+            Math.min(
+              atlasWeight[
+                ni
+              ],
+              1
+            );
+
+
+          sumR +=
+            getAtlasAverageChannel(
+              atlasR,
+              ni
+            ) *
+            w;
+
+
+          sumG +=
+            getAtlasAverageChannel(
+              atlasG,
+              ni
+            ) *
+            w;
+
+
+          sumB +=
+            getAtlasAverageChannel(
+              atlasB,
+              ni
+            ) *
+            w;
+
+
+          weight +=
+            w;
+        }
+
+
+        if (
+          weight >
+          0
+        ) {
+
+          newR[index] =
+            sumR /
+            weight *
+            0.35;
+
+          newG[index] =
+            sumG /
+            weight *
+            0.35;
+
+          newB[index] =
+            sumB /
+            weight *
+            0.35;
+
+          newWeight[index] =
+            0.35;
+        }
+      }
+    }
+
+
+    atlasR.set(
+      newR
+    );
+
+    atlasG.set(
+      newG
+    );
+
+    atlasB.set(
+      newB
+    );
+
+    atlasWeight.set(
+      newWeight
+    );
+  }
+}
+
+
+function getAtlasAverageChannel(
+  channel,
+  index
+) {
+
+  const weight =
+    atlasWeight[
+      index
+    ];
+
+
+  if (
+    weight <=
+    0
+  ) {
+
+    return 0;
+  }
+
+
+  return (
+    channel[
+      index
+    ] /
+    weight
+  );
+}
+
+
+// ==============================================================
+// APPEARANCE SAMPLING
+// ==============================================================
+
+function sampleAppearance(
+  yaw,
+  pitch
+) {
+
+  yaw =
+    normalizeAngle(
+      yaw
+    );
+
+
+  pitch =
+    clamp(
+      pitch,
+      -89 * DEG,
+      89 * DEG
+    );
+
+
+  const fx =
+    yaw /
+    TAU *
+    ATLAS_WIDTH;
+
+
+  const fy =
+    pitchToAtlasY(
+      pitch
+    );
+
+
+  const x0 =
+    Math.floor(
+      fx
+    ) %
+    ATLAS_WIDTH;
+
+
+  const x1 =
+    (
+      x0 +
+      1
+    ) %
+    ATLAS_WIDTH;
+
+
+  const tx =
+    fx -
+    Math.floor(
+      fx
+    );
+
+
+  const i0 =
+    fy *
+    ATLAS_WIDTH +
+    x0;
+
+
+  const i1 =
+    fy *
+    ATLAS_WIDTH +
+    x1;
+
+
+  const color0 =
+    atlasColorAt(
+      i0
+    );
+
+
+  const color1 =
+    atlasColorAt(
+      i1
+    );
+
+
+  return {
+
+    r:
+      lerp(
+        color0.r,
+        color1.r,
+        tx
+      ),
+
+    g:
+      lerp(
+        color0.g,
+        color1.g,
+        tx
+      ),
+
+    b:
+      lerp(
+        color0.b,
+        color1.b,
+        tx
+      ),
+
+    valid:
+      color0.valid ||
+      color1.valid
+
+  };
+}
+
+
+function atlasColorAt(
+  index
+) {
+
+  const weight =
+    atlasWeight[
+      index
+    ];
+
+
+  if (
+    weight <=
+    0.01
+  ) {
+
+    return {
+
+      r:
+        128,
+
+      g:
+        128,
+
+      b:
+        128,
+
+      valid:
+        false
+
+    };
+  }
+
+
+  return {
+
+    r:
+      clamp(
+        atlasR[
+          index
+        ] /
+        weight,
+        0,
+        255
+      ),
+
+    g:
+      clamp(
+        atlasG[
+          index
+        ] /
+        weight,
+        0,
+        255
+      ),
+
+    b:
+      clamp(
+        atlasB[
+          index
+        ] /
+        weight,
+        0,
+        255
+      ),
+
+    valid:
+      true
+
+  };
+}
+
+
+// ==============================================================
+// LIGHTING ANALYSIS
+// ==============================================================
+
+function analyzeLighting() {
+
+  let totalBrightness =
+    0;
+
+  let totalWeight =
+    0;
+
+  let totalWarmth =
+    0;
+
+
+  let brightestYaw =
+    0;
+
+  let brightestValue =
+    -Infinity;
+
+
+  for (
+    let x = 0;
+    x < ATLAS_WIDTH;
+    x++
+  ) {
+
+    let directionBrightness =
+      0;
+
+    let directionWeight =
+      0;
+
+
+    /*
+      Favor roughly horizontal / upper parts of the panorama
+      when estimating likely light direction.
+
+      Windows and lamps tend to appear there.
+    */
+
+    for (
+      let y = 8;
+      y <
+      Math.floor(
+        ATLAS_HEIGHT *
+        0.58
+      );
+      y++
+    ) {
+
+      const index =
+        y *
+        ATLAS_WIDTH +
+        x;
+
+
+      const weight =
+        atlasWeight[
+          index
+        ];
+
+
+      if (
+        weight <=
+        0.05
+      ) {
+
+        continue;
+      }
+
+
+      const r =
+        atlasR[
+          index
+        ] /
+        weight;
+
+      const g =
+        atlasG[
+          index
+        ] /
+        weight;
+
+      const b =
+        atlasB[
+          index
+        ] /
+        weight;
+
+
+      const brightness =
+        (
+          r *
+          0.299 +
+          g *
+          0.587 +
+          b *
+          0.114
+        ) /
+        255;
+
+
+      directionBrightness +=
+        brightness;
+
+      directionWeight++;
+
+
+      totalBrightness +=
+        brightness;
+
+      totalWeight++;
+
+
+      /*
+        Positive = warmer / more reddish.
+        Negative = cooler / more bluish.
+      */
+
+      totalWarmth +=
+        (
+          r -
+          b
+        ) /
+        255;
+    }
+
+
+    if (
+      directionWeight >
+      0
+    ) {
+
+      const average =
+        directionBrightness /
+        directionWeight;
+
+
+      if (
+        average >
+        brightestValue
+      ) {
+
+        brightestValue =
+          average;
+
+        brightestYaw =
+          x /
+          ATLAS_WIDTH *
+          TAU;
+      }
+    }
+  }
+
+
+  if (
+    totalWeight >
+    0
+  ) {
+
+    lighting.averageBrightness =
+      totalBrightness /
+      totalWeight;
+
+
+    lighting.warmth =
+      totalWarmth /
+      totalWeight;
+  }
+
+
+  if (
+    brightestValue >
+    0
+  ) {
+
+    lighting.brightestValue =
+      brightestValue;
+
+    lighting.brightestYaw =
+      brightestYaw;
+  }
+}
+
+
+// ==============================================================
+// ROOM FINALIZATION
+// ==============================================================
+
+function finalizeRoomGeometry() {
+
+  finalizeWallDepth();
+
+  finalizeCeiling();
+
+  finalizeFloor();
+}
+
+
+// ==============================================================
+// WALL FINALIZATION
+// ==============================================================
+
+function finalizeWallDepth() {
+
+  let valid =
+    0;
+
+
+  for (
+    let i = 0;
+    i < MAP_BINS;
+    i++
+  ) {
+
+    if (
+      Number.isFinite(
+        wallDepth[
+          i
+        ]
+      )
+    ) {
+
+      valid++;
+    }
+  }
+
+
+  if (
+    valid <
+    12
+  ) {
+
+    createFallbackRoom();
+
+    return;
+  }
+
+
+  fillCircularMissingValues(
+    wallDepth,
+    DEFAULT_WALL_DISTANCE
+  );
+
+
+  /*
+    Smooth heavily.
+
+    Raw visual parallax is noisy.
+  */
+
+  smoothCircularArray(
+    wallDepth,
+    5
+  );
+
+
+  for (
+    let i = 0;
+    i < MAP_BINS;
+    i++
+  ) {
+
+    wallDepth[i] =
+      clamp(
+        wallDepth[i],
+        1.45,
+        MAX_WALL_DISTANCE
+      );
+  }
+}
+
+
+// ==============================================================
+// CEILING FINALIZATION
+// ==============================================================
+
+function finalizeCeiling() {
+
+  let valid =
+    0;
+
+
+  for (
+    let i = 0;
+    i < MAP_BINS;
+    i++
+  ) {
+
+    if (
+      Number.isFinite(
+        ceilingHeight[
+          i
+        ]
+      )
+    ) {
+
+      valid++;
+    }
+  }
+
+
+  if (
+    valid <
+    8
+  ) {
+
+    ceilingHeight.fill(
+      DEFAULT_CEILING_HEIGHT
+    );
+
+    return;
+  }
+
+
+  fillCircularMissingValues(
+    ceilingHeight,
+    DEFAULT_CEILING_HEIGHT
+  );
+
+
+  /*
+    Less smoothing than wall depth so attic / slope shapes
+    can survive.
+  */
+
+  smoothCircularArray(
+    ceilingHeight,
+    3
+  );
+
+
+  for (
+    let i = 0;
+    i < MAP_BINS;
+    i++
+  ) {
+
+    ceilingHeight[i] =
+      clamp(
+        ceilingHeight[i],
+        MIN_CEILING_HEIGHT,
+        MAX_CEILING_HEIGHT
+      );
+  }
+}
+
+
+// ==============================================================
+// FLOOR FINALIZATION
+// ==============================================================
+
+function finalizeFloor() {
+
+  let values =
+    [];
+
+
+  for (
+    let i = 0;
+    i < MAP_BINS;
+    i++
+  ) {
+
+    if (
+      Number.isFinite(
+        floorHeight[
+          i
+        ]
+      )
+    ) {
+
+      values.push(
+        floorHeight[i]
+      );
+    }
+  }
+
+
+  /*
+    Use a global-ish floor level to prevent the game from
+    becoming seasick.
+
+    Small directional variation is still allowed.
+  */
+
+  const baseFloor =
+    values.length >
+    0
+      ?
+      median(
+        values
+      )
+      :
+      0;
+
+
+  for (
+    let i = 0;
+    i < MAP_BINS;
+    i++
+  ) {
+
+    if (
+      !Number.isFinite(
+        floorHeight[
+          i
+        ]
+      )
+    ) {
+
+      floorHeight[i] =
+        baseFloor;
+    }
+
+    else {
+
+      floorHeight[i] =
+        lerp(
+          baseFloor,
+          floorHeight[i],
+          0.25
+        );
+    }
+  }
+
+
+  smoothCircularArray(
+    floorHeight,
+    4
+  );
+}
+
+
+// ==============================================================
+// CIRCULAR ARRAY HELPERS
+// ==============================================================
+
+function fillCircularMissingValues(
+  array,
+  fallback
+) {
+
+  const copy =
+    new Float32Array(
+      array
+    );
+
+
+  for (
+    let i = 0;
+    i < array.length;
+    i++
+  ) {
+
+    if (
+      Number.isFinite(
+        copy[
+          i
+        ]
+      )
+    ) {
+
+      continue;
+    }
+
+
+    let left =
+      null;
+
+    let right =
+      null;
+
+
+    for (
+      let distance = 1;
+      distance <
+      array.length /
+      2;
+      distance++
+    ) {
+
+      const index =
+        (
+          i -
+          distance +
+          array.length
+        ) %
+        array.length;
+
+
+      if (
+        Number.isFinite(
+          copy[
+            index
+          ]
+        )
+      ) {
+
+        left = {
+
+          value:
+            copy[
+              index
+            ],
+
+          distance
+
+        };
+
+        break;
+      }
+    }
+
+
+    for (
+      let distance = 1;
+      distance <
+      array.length /
+      2;
+      distance++
+    ) {
+
+      const index =
+        (
+          i +
+          distance
+        ) %
+        array.length;
+
+
+      if (
+        Number.isFinite(
+          copy[
+            index
+          ]
+        )
+      ) {
+
+        right = {
+
+          value:
+            copy[
+              index
+            ],
+
+          distance
+
+        };
+
+        break;
+      }
+    }
+
+
+    if (
+      left &&
+      right
+    ) {
+
+      const t =
+        left.distance /
+        (
+          left.distance +
+          right.distance
+        );
+
+
+      array[i] =
+        lerp(
+          left.value,
+          right.value,
+          t
+        );
+    }
+
+    else if (
+      left
+    ) {
+
+      array[i] =
+        left.value;
+    }
+
+    else if (
+      right
+    ) {
+
+      array[i] =
+        right.value;
+    }
+
+    else {
+
+      array[i] =
+        fallback;
+    }
+  }
+}
+
+
+function smoothCircularArray(
+  array,
+  passes
+) {
+
+  for (
+    let pass = 0;
+    pass < passes;
+    pass++
+  ) {
+
+    const copy =
+      new Float32Array(
+        array
+      );
+
+
+    for (
+      let i = 0;
+      i < array.length;
+      i++
+    ) {
+
+      const a =
+        copy[
+          (
+            i - 2 +
+            array.length
+          ) %
+          array.length
+        ];
+
+
+      const b =
+        copy[
+          (
+            i - 1 +
+            array.length
+          ) %
+          array.length
+        ];
+
+
+      const c =
+        copy[
+          i
+        ];
+
+
+      const d =
+        copy[
+          (
+            i + 1
+          ) %
+          array.length
+        ];
+
+
+      const e =
+        copy[
+          (
+            i + 2
+          ) %
+          array.length
+        ];
+
+
+      array[i] =
+        (
+          a +
+          b *
+          2 +
+          c *
+          3 +
+          d *
+          2 +
+          e
+        ) /
+        9;
+    }
+  }
+}
+
+
+// ==============================================================
+// FALLBACK ROOM
+// ==============================================================
+
+function createFallbackRoom() {
+
+  /*
+    Rectangular-ish fallback.
+
+    If visual depth fails, you can still enter Play Mode.
+  */
+
+  for (
+    let i = 0;
+    i < MAP_BINS;
+    i++
+  ) {
+
+    const angle =
+      binToAngle(
+        i
+      );
+
+
+    const horizontal =
+      Math.abs(
+        Math.sin(
+          angle
+        )
+      );
+
+
+    const vertical =
+      Math.abs(
+        Math.cos(
+          angle
+        )
+      );
+
+
+    const xHit =
+      3.5 /
+      Math.max(
+        horizontal,
+        0.001
+      );
+
+
+    const zHit =
+      4.2 /
+      Math.max(
+        vertical,
+        0.001
+      );
+
+
+    wallDepth[i] =
+      Math.min(
+        xHit,
+        zHit
+      );
+
+
+    ceilingHeight[i] =
+      DEFAULT_CEILING_HEIGHT;
+
+
+    floorHeight[i] =
+      0;
+  }
+}
+
+
+// ==============================================================
+// INTERPOLATED ROOM VALUES
+// ==============================================================
+
+function sampleCircularArray(
+  array,
+  angle
+) {
+
+  const exact =
+    normalizeAngle(
+      angle
+    ) /
+    TAU *
+    array.length;
+
+
+  const a =
+    Math.floor(
+      exact
+    ) %
+    array.length;
+
+
+  const b =
+    (
+      a +
+      1
+    ) %
+    array.length;
+
+
+  const t =
+    exact -
+    Math.floor(
+      exact
+    );
+
+
+  return lerp(
+    array[
+      a
+    ],
+    array[
+      b
+    ],
+    t
+  );
+}
+
+
+function getBoundaryDistance(
+  angle
+) {
+
+  return sampleCircularArray(
+    wallDepth,
+    angle
+  );
+}
+
+
+function getCeilingHeight(
+  angle
+) {
+
+  return sampleCircularArray(
+    ceilingHeight,
+    angle
+  );
+}
+
+
+function getFloorHeight(
+  angle
+) {
+
+  return sampleCircularArray(
+    floorHeight,
+    angle
+  );
+}
+
+
+// ==============================================================
+// ROOM COLLISION
+// ==============================================================
+
+function pointInsideRoom(
+  x,
+  z,
+  margin = 0
+) {
+
+  const distance =
+    Math.sqrt(
+      x *
+      x +
+      z *
+      z
+    );
+
+
+  const angle =
+    Math.atan2(
+      x,
+      z
+    );
+
+
+  const boundary =
+    getBoundaryDistance(
+      angle
+    );
+
+
+  return (
+    distance <
+    boundary -
+    margin
   );
 }
 
@@ -1829,97 +3943,109 @@ function coveragePercent() {
 
 function drawScanView() {
 
-  const w =
+  const width =
     window.innerWidth;
 
-  const h =
+  const height =
     window.innerHeight;
 
 
   ctx.clearRect(
     0,
     0,
-    w,
-    h
+    width,
+    height
   );
 
 
   /*
-    Tracked features.
+    Feature tracks.
   */
 
   ctx.strokeStyle =
-    "rgba(255,255,255,0.7)";
+    "rgba(255,255,255,0.65)";
 
   ctx.fillStyle =
-    "rgba(255,255,255,0.75)";
+    "rgba(255,255,255,0.8)";
 
   ctx.lineWidth =
     1;
 
 
   for (
-    const track of trackedPoints
+    const track of
+    trackedPoints
   ) {
 
-    const x =
+    const x0 =
+      track.x0 /
+      CV_WIDTH *
+      width;
+
+
+    const y0 =
+      track.y0 /
+      CV_HEIGHT *
+      height;
+
+
+    const x1 =
       track.x1 /
       CV_WIDTH *
-      w;
+      width;
 
-    const y =
+
+    const y1 =
       track.y1 /
       CV_HEIGHT *
-      h;
+      height;
+
+
+    ctx.beginPath();
+
+    ctx.moveTo(
+      x0,
+      y0
+    );
+
+    ctx.lineTo(
+      x1,
+      y1
+    );
+
+    ctx.stroke();
 
 
     ctx.beginPath();
 
     ctx.arc(
-      x,
-      y,
+      x1,
+      y1,
       2,
       0,
       TAU
     );
 
     ctx.fill();
-
-
-    ctx.beginPath();
-
-    ctx.moveTo(
-      track.x0 /
-      CV_WIDTH *
-      w,
-
-      track.y0 /
-      CV_HEIGHT *
-      h
-    );
-
-    ctx.lineTo(
-      x,
-      y
-    );
-
-    ctx.stroke();
   }
 
 
   /*
-    Center reticle.
+    Reticle.
   */
 
   ctx.strokeStyle =
     "rgba(255,255,255,0.85)";
 
+
   ctx.beginPath();
 
   ctx.arc(
-    w / 2,
-    h / 2,
-    22,
+    width /
+    2,
+    height /
+    2,
+    23,
     0,
     TAU
   );
@@ -1928,162 +4054,37 @@ function drawScanView() {
 
 
   /*
-    Tiny radar map.
+    Mini radar.
   */
 
-  drawMiniMap(
-    w - 88,
-    115,
-    68
+  drawScanMiniMap(
+    width -
+    82,
+    120,
+    62
   );
 }
 
 
 // ==============================================================
-// MAP PREVIEW
+// SCAN MINI MAP
 // ==============================================================
 
-function drawMapPreview() {
-
-  const w =
-    window.innerWidth;
-
-  const h =
-    window.innerHeight;
-
-
-  ctx.clearRect(
-    0,
-    0,
-    w,
-    h
-  );
-
-
-  ctx.fillStyle =
-    "rgba(0,0,0,0.58)";
-
-  ctx.fillRect(
-    0,
-    0,
-    w,
-    h
-  );
-
-
-  const radius =
-    Math.min(
-      w,
-      h
-    ) * 0.33;
-
-
-  const cx =
-    w / 2;
-
-  const cy =
-    h / 2;
-
-
-  ctx.strokeStyle =
-    "white";
-
-  ctx.lineWidth =
-    2;
-
-  ctx.beginPath();
-
-
-  for (
-    let i = 0;
-    i <= MAP_BINS;
-    i++
-  ) {
-
-    const bin =
-      i % MAP_BINS;
-
-    const angle =
-      binToAngle(bin);
-
-    const distance =
-      radialDepth[bin];
-
-
-    const scale =
-      distance /
-      MAX_WALL_DISTANCE;
-
-
-    const x =
-      cx +
-      Math.sin(angle) *
-      radius *
-      scale;
-
-    const y =
-      cy -
-      Math.cos(angle) *
-      radius *
-      scale;
-
-
-    if (i === 0) {
-
-      ctx.moveTo(
-        x,
-        y
-      );
-    }
-
-    else {
-
-      ctx.lineTo(
-        x,
-        y
-      );
-    }
-  }
-
-
-  ctx.stroke();
-
-
-  ctx.fillStyle =
-    "white";
-
-  ctx.beginPath();
-
-  ctx.arc(
-    cx,
-    cy,
-    5,
-    0,
-    TAU
-  );
-
-  ctx.fill();
-}
-
-
-// ==============================================================
-// MINI MAP
-// ==============================================================
-
-function drawMiniMap(
-  cx,
-  cy,
+function drawScanMiniMap(
+  centerX,
+  centerY,
   radius
 ) {
 
   ctx.fillStyle =
     "rgba(0,0,0,0.45)";
 
+
   ctx.beginPath();
 
   ctx.arc(
-    cx,
-    cy,
+    centerX,
+    centerY,
     radius,
     0,
     TAU
@@ -2114,7 +4115,9 @@ function drawMiniMap(
 
     if (
       !Number.isFinite(
-        radialDepth[i]
+        wallDepth[
+          i
+        ]
       )
     ) {
 
@@ -2123,27 +4126,43 @@ function drawMiniMap(
 
 
     const angle =
-      binToAngle(i);
+      binToAngle(
+        i
+      );
+
+
+    const distance =
+      wallDepth[
+        i
+      ];
+
 
     const r =
-      radialDepth[i] /
+      distance /
       MAX_WALL_DISTANCE *
       radius *
-      0.86;
+      0.85;
 
 
     const x =
-      cx +
-      Math.sin(angle) *
+      centerX +
+      Math.sin(
+        angle
+      ) *
       r;
+
 
     const y =
-      cy -
-      Math.cos(angle) *
+      centerY -
+      Math.cos(
+        angle
+      ) *
       r;
 
 
-    if (!started) {
+    if (
+      !started
+    ) {
 
       ctx.moveTo(
         x,
@@ -2167,34 +4186,257 @@ function drawMiniMap(
   ctx.stroke();
 
 
+  /*
+    Current camera direction.
+  */
+
+  const yaw =
+    currentYaw();
+
+
+  ctx.strokeStyle =
+    "white";
+
+
+  ctx.beginPath();
+
+  ctx.moveTo(
+    centerX,
+    centerY
+  );
+
+  ctx.lineTo(
+    centerX +
+    Math.sin(
+      yaw
+    ) *
+    radius *
+    0.72,
+
+    centerY -
+    Math.cos(
+      yaw
+    ) *
+    radius *
+    0.72
+  );
+
+  ctx.stroke();
+}
+
+
+// ==============================================================
+// MAP PREVIEW
+// ==============================================================
+
+function drawMapPreview() {
+
+  const width =
+    window.innerWidth;
+
+  const height =
+    window.innerHeight;
+
+
+  ctx.clearRect(
+    0,
+    0,
+    width,
+    height
+  );
+
+
+  /*
+    Use captured average appearance instead of plain gray.
+  */
+
+  const roomColor =
+    sampleAppearance(
+      0,
+      0
+    );
+
+
+  ctx.fillStyle =
+    `rgb(
+      ${Math.round(roomColor.r * 0.18)},
+      ${Math.round(roomColor.g * 0.18)},
+      ${Math.round(roomColor.b * 0.18)}
+    )`;
+
+
+  ctx.fillRect(
+    0,
+    0,
+    width,
+    height
+  );
+
+
+  const radius =
+    Math.min(
+      width,
+      height
+    ) *
+    0.33;
+
+
+  const centerX =
+    width /
+    2;
+
+
+  const centerY =
+    height /
+    2;
+
+
+  ctx.strokeStyle =
+    "rgba(255,255,255,0.95)";
+
+  ctx.lineWidth =
+    2;
+
+
+  ctx.beginPath();
+
+
+  for (
+    let i = 0;
+    i <= MAP_BINS;
+    i++
+  ) {
+
+    const bin =
+      i %
+      MAP_BINS;
+
+
+    const angle =
+      binToAngle(
+        bin
+      );
+
+
+    const distance =
+      wallDepth[
+        bin
+      ];
+
+
+    const scale =
+      distance /
+      MAX_WALL_DISTANCE;
+
+
+    const x =
+      centerX +
+      Math.sin(
+        angle
+      ) *
+      radius *
+      scale;
+
+
+    const y =
+      centerY -
+      Math.cos(
+        angle
+      ) *
+      radius *
+      scale;
+
+
+    if (
+      i === 0
+    ) {
+
+      ctx.moveTo(
+        x,
+        y
+      );
+    }
+
+    else {
+
+      ctx.lineTo(
+        x,
+        y
+      );
+    }
+  }
+
+
+  ctx.stroke();
+
+
+  /*
+    Show player origin.
+  */
+
   ctx.fillStyle =
     "white";
+
 
   ctx.beginPath();
 
   ctx.arc(
-    cx,
-    cy,
-    3,
+    centerX,
+    centerY,
+    5,
     0,
     TAU
   );
 
   ctx.fill();
+
+
+  /*
+    Lighting direction.
+  */
+
+  ctx.strokeStyle =
+    "rgba(255,255,200,0.9)";
+
+
+  ctx.beginPath();
+
+  ctx.moveTo(
+    centerX,
+    centerY
+  );
+
+
+  ctx.lineTo(
+    centerX +
+    Math.sin(
+      lighting.brightestYaw
+    ) *
+    radius *
+    0.5,
+
+    centerY -
+    Math.cos(
+      lighting.brightestYaw
+    ) *
+    radius *
+    0.5
+  );
+
+
+  ctx.stroke();
 }
 
 
 // ==============================================================
-// CREATE PLAY BUTTON
+// PLAY BUTTON
 // ==============================================================
-
-let playButton =
-  null;
-
 
 function createPlayButton() {
 
-  if (playButton) {
+  if (
+    playButton
+  ) {
 
     playButton.remove();
   }
@@ -2218,11 +4460,9 @@ function createPlayButton() {
     "1 / -1";
 
 
-  document
-    .querySelector("#buttons")
-    .appendChild(
-      playButton
-    );
+  buttonsContainer.appendChild(
+    playButton
+  );
 
 
   playButton.addEventListener(
@@ -2238,46 +4478,55 @@ function createPlayButton() {
 
 function startGame() {
 
-  playing =
-    true;
-
   scanning =
     false;
 
+  playing =
+    true;
+
 
   /*
-    Hide camera.
-
-    The game is now fully generated locally.
+    Camera is already dead at this point.
   */
 
-  video.style.display =
-    "none";
+  stopCameraCompletely();
 
 
-  centerMessage.classList.add(
-    "hidden"
-  );
+  centerMessage
+    .classList
+    .add(
+      "hidden"
+    );
 
 
   progress.style.display =
     "none";
 
 
-  startScanButton.classList.add(
-    "hidden"
-  );
-
-  finishScanButton.classList.add(
-    "hidden"
-  );
-
-  clearButton.classList.add(
-    "hidden"
-  );
+  startScanButton
+    .classList
+    .add(
+      "hidden"
+    );
 
 
-  if (playButton) {
+  finishScanButton
+    .classList
+    .add(
+      "hidden"
+    );
+
+
+  clearButton
+    .classList
+    .add(
+      "hidden"
+    );
+
+
+  if (
+    playButton
+  ) {
 
     playButton.remove();
 
@@ -2286,104 +4535,24 @@ function startGame() {
   }
 
 
-  status.textContent =
-    "PLAY MODE";
-
-
   player.x =
     0;
 
   player.z =
     0;
 
-
-  /*
-    Face approximately the same direction as the phone was facing
-    at the end of the scan.
-  */
+  player.pitch =
+    0;
 
   player.yaw =
-    orientation.available
-      ? orientation.alpha * DEG
-      : 0;
+    scanBaseYaw;
 
 
   createJoysticks();
-}
 
 
-// ==============================================================
-// ROOM COLLISION
-// ==============================================================
-
-function getBoundaryDistance(
-  worldAngle
-) {
-
-  const exact =
-    normalizeAngle(
-      worldAngle
-    ) /
-    TAU *
-    MAP_BINS;
-
-
-  const a =
-    Math.floor(
-      exact
-    ) % MAP_BINS;
-
-  const b =
-    (
-      a + 1
-    ) % MAP_BINS;
-
-
-  const t =
-    exact -
-    Math.floor(
-      exact
-    );
-
-
-  return lerp(
-    radialDepth[a],
-    radialDepth[b],
-    t
-  );
-}
-
-
-function pointInsideRoom(
-  x,
-  z,
-  margin = 0
-) {
-
-  const distance =
-    Math.sqrt(
-      x * x +
-      z * z
-    );
-
-
-  const angle =
-    Math.atan2(
-      x,
-      z
-    );
-
-
-  const boundary =
-    getBoundaryDistance(
-      angle
-    );
-
-
-  return (
-    distance <
-    boundary -
-    margin
+  setStatus(
+    "PLAY MODE — camera remains OFF"
   );
 }
 
@@ -2393,18 +4562,12 @@ function pointInsideRoom(
 // ==============================================================
 
 function updatePlayer(
-  dt
+  deltaTime
 ) {
-
-  /*
-    Left joystick:
-
-      y = forward/back
-      x = strafe
-  */
 
   const forward =
     -moveStick.y;
+
 
   const strafe =
     moveStick.x;
@@ -2415,13 +4578,14 @@ function updatePlayer(
       player.yaw
     );
 
+
   const cos =
     Math.cos(
       player.yaw
     );
 
 
-  const dx =
+  const moveX =
     (
       sin *
       forward +
@@ -2429,10 +4593,10 @@ function updatePlayer(
       strafe
     ) *
     MOVE_SPEED *
-    dt;
+    deltaTime;
 
 
-  const dz =
+  const moveZ =
     (
       cos *
       forward -
@@ -2440,70 +4604,69 @@ function updatePlayer(
       strafe
     ) *
     MOVE_SPEED *
-    dt;
+    deltaTime;
 
 
   /*
-    Separate axis collision gives a basic wall-sliding effect.
+    Axis-separated collision gives a basic wall-slide effect.
   */
 
-  const testX =
+  const nextX =
     player.x +
-    dx;
+    moveX;
 
 
   if (
     pointInsideRoom(
-      testX,
+      nextX,
       player.z,
       PLAYER_RADIUS
     )
   ) {
 
     player.x =
-      testX;
+      nextX;
   }
 
 
-  const testZ =
+  const nextZ =
     player.z +
-    dz;
+    moveZ;
 
 
   if (
     pointInsideRoom(
       player.x,
-      testZ,
+      nextZ,
       PLAYER_RADIUS
     )
   ) {
 
     player.z =
-      testZ;
+      nextZ;
   }
 
 
-  /*
-    Right joystick.
-  */
-
-  player.yaw +=
-    lookStick.x *
-    TURN_SPEED *
-    dt;
+  player.yaw =
+    normalizeAngle(
+      player.yaw +
+      lookStick.x *
+      TURN_SPEED *
+      deltaTime
+    );
 
 
   player.pitch +=
     lookStick.y *
-    1.2 *
-    dt;
+    1.35 *
+    deltaTime;
 
 
   player.pitch =
     clamp(
       player.pitch,
-      -0.55,
-      0.55
+      -70 * DEG,
+      70 * DEG
     );
 }
 
@@ -2516,23 +4679,11 @@ function rayDistance(
   angle
 ) {
 
-  /*
-    We're not intersecting polygon segments.
-
-    Instead, we march through the radial room representation.
-
-    That's cheap and handles arbitrary scan shapes.
-  */
-
-
-  const step =
-    0.045;
-
-
   const sin =
     Math.sin(
       angle
     );
+
 
   const cos =
     Math.cos(
@@ -2541,29 +4692,31 @@ function rayDistance(
 
 
   for (
-    let d = 0.05;
-    d < MAX_RAY_DISTANCE;
-    d += step
+    let distance = 0.04;
+    distance < MAX_RAY_DISTANCE;
+    distance += RAY_STEP
   ) {
 
     const x =
       player.x +
-      sin * d;
+      sin *
+      distance;
+
 
     const z =
       player.z +
-      cos * d;
+      cos *
+      distance;
 
 
     if (
       !pointInsideRoom(
         x,
-        z,
-        0
+        z
       )
     ) {
 
-      return d;
+      return distance;
     }
   }
 
@@ -2573,77 +4726,148 @@ function rayDistance(
 
 
 // ==============================================================
-// FIRST PERSON RENDERER
+// LIGHTING FACTOR
+// ==============================================================
+
+function directionalLightFactor(
+  surfaceYaw
+) {
+
+  /*
+    Brightest captured direction becomes a weak game light source.
+
+    This is deliberately subtle because camera auto-exposure can make
+    lighting estimates unreliable.
+  */
+
+  let difference =
+    Math.abs(
+      normalizeAngle(
+        surfaceYaw -
+        lighting.brightestYaw
+      )
+    );
+
+
+  if (
+    difference >
+    Math.PI
+  ) {
+
+    difference =
+      TAU -
+      difference;
+  }
+
+
+  const facing =
+    (
+      Math.cos(
+        difference
+      ) +
+      1
+    ) *
+    0.5;
+
+
+  const ambient =
+    0.50 +
+    lighting.averageBrightness *
+    0.28;
+
+
+  const directional =
+    facing *
+    0.24 *
+    lighting.brightestValue;
+
+
+  return clamp(
+    ambient +
+    directional,
+    0.42,
+    1.15
+  );
+}
+
+
+// ==============================================================
+// FIRST PERSON RENDERING
 // ==============================================================
 
 function renderGame() {
 
-  const w =
+  const width =
     window.innerWidth;
 
-  const h =
+  const height =
     window.innerHeight;
 
 
-  /*
-    SKY
-  */
-
-  ctx.fillStyle =
-    "#17191d";
-
-  ctx.fillRect(
+  ctx.clearRect(
     0,
     0,
-    w,
-    h / 2
+    width,
+    height
   );
 
 
   /*
-    FLOOR
-  */
+    Number of horizontal ray columns.
 
-  ctx.fillStyle =
-    "#292929";
-
-  ctx.fillRect(
-    0,
-    h / 2,
-    w,
-    h / 2
-  );
-
-
-  /*
-    Horizon pitch.
-  */
-
-  const horizon =
-    h / 2 +
-    player.pitch *
-    h *
-    0.45;
-
-
-  /*
-    Number of rays.
-
-    Don't render one ray per physical display pixel on an iPhone.
+    Each column is drawn in several vertical segments so we can use
+    the captured color / image atlas without rendering every physical
+    screen pixel.
   */
 
   const columns =
     Math.min(
-      220,
-      Math.floor(
-        w / 2
+      240,
+      Math.ceil(
+        width /
+        2
       )
     );
 
 
   const columnWidth =
-    w /
+    width /
     columns;
+
+
+  const verticalSegments =
+    Math.min(
+      90,
+      Math.ceil(
+        height /
+        6
+      )
+    );
+
+
+  const segmentHeight =
+    height /
+    verticalSegments;
+
+
+  const projectionScale =
+    height /
+    (
+      2 *
+      Math.tan(
+        GAME_VFOV /
+        2
+      )
+    );
+
+
+  const horizon =
+    height /
+    2 +
+    Math.tan(
+      player.pitch
+    ) *
+    projectionScale;
 
 
   for (
@@ -2652,33 +4876,37 @@ function renderGame() {
     column++
   ) {
 
-    const t =
-      column /
+    const normalizedColumn =
       (
-        columns - 1
-      );
+        column +
+        0.5
+      ) /
+      columns;
 
 
     const rayOffset =
       (
-        t - 0.5
+        normalizedColumn -
+        0.5
       ) *
-      FOV;
+      GAME_HFOV;
 
 
-    const rayAngle =
-      player.yaw +
-      rayOffset;
+    const rayYaw =
+      normalizeAngle(
+        player.yaw +
+        rayOffset
+      );
 
 
     let distance =
       rayDistance(
-        rayAngle
+        rayYaw
       );
 
 
     /*
-      Remove fisheye distortion.
+      Correct fisheye.
     */
 
     distance *=
@@ -2690,53 +4918,301 @@ function renderGame() {
     distance =
       Math.max(
         distance,
-        0.05
+        0.08
       );
 
 
-    const wallHeight =
-      Math.min(
-        h * 2.2,
-        h /
-        distance *
-        1.55
+    const ceiling =
+      getCeilingHeight(
+        rayYaw
       );
 
 
-    const top =
-      horizon -
-      wallHeight /
-      2;
+    const floor =
+      getFloorHeight(
+        rayYaw
+      );
 
 
     /*
-      Distance shading.
-
-      No texture needed.
+      Perspective projection of ceiling-wall and floor-wall edges.
     */
 
-    const brightness =
-      Math.round(
-        clamp(
-          225 -
-          distance * 22,
-          55,
-          210
-        )
-      );
+    const ceilingScreenY =
+      horizon -
+      (
+        ceiling -
+        EYE_HEIGHT
+      ) /
+      distance *
+      projectionScale;
 
 
-    ctx.fillStyle =
-      `rgb(${brightness},${brightness},${brightness})`;
+    const floorScreenY =
+      horizon -
+      (
+        floor -
+        EYE_HEIGHT
+      ) /
+      distance *
+      projectionScale;
 
 
-    ctx.fillRect(
+    const x =
       column *
-      columnWidth,
-      top,
-      columnWidth + 1,
-      wallHeight
-    );
+      columnWidth;
+
+
+    /*
+      Render each vertical segment.
+
+      - Above wall top = ceiling
+      - Between edges = wall
+      - Below bottom = floor
+    */
+
+    for (
+      let row = 0;
+      row < verticalSegments;
+      row++
+    ) {
+
+      const y =
+        row *
+        segmentHeight;
+
+
+      const sampleY =
+        y +
+        segmentHeight *
+        0.5;
+
+
+      const viewPitch =
+        player.pitch +
+
+        Math.atan(
+          (
+            height /
+            2 -
+            sampleY
+          ) /
+          projectionScale
+        );
+
+
+      const appearance =
+        sampleAppearance(
+          rayYaw,
+          viewPitch
+        );
+
+
+      let r =
+        appearance.r;
+
+      let g =
+        appearance.g;
+
+      let b =
+        appearance.b;
+
+
+      /*
+        Fallback colors when the user didn't scan that direction.
+      */
+
+      if (
+        !appearance.valid
+      ) {
+
+        if (
+          sampleY <
+          ceilingScreenY
+        ) {
+
+          r =
+            185;
+
+          g =
+            185;
+
+          b =
+            180;
+        }
+
+        else if (
+          sampleY >
+          floorScreenY
+        ) {
+
+          r =
+            85;
+
+          g =
+            78;
+
+          b =
+            68;
+        }
+
+        else {
+
+          r =
+            150;
+
+          g =
+            150;
+
+          b =
+            150;
+        }
+      }
+
+
+      if (
+        sampleY >=
+        ceilingScreenY &&
+        sampleY <=
+        floorScreenY
+      ) {
+
+        /*
+          WALL.
+
+          Apply distance shading and captured lighting direction.
+        */
+
+        const distanceShade =
+          clamp(
+            1 -
+            distance /
+            15,
+            0.42,
+            1
+          );
+
+
+        const light =
+          directionalLightFactor(
+            rayYaw
+          );
+
+
+        r *=
+          distanceShade *
+          light;
+
+        g *=
+          distanceShade *
+          light;
+
+        b *=
+          distanceShade *
+          light;
+      }
+
+      else if (
+        sampleY <
+        ceilingScreenY
+      ) {
+
+        /*
+          CEILING.
+
+          Slightly softer and brighter.
+        */
+
+        const brightness =
+          0.76 +
+          lighting.averageBrightness *
+          0.25;
+
+
+        r *=
+          brightness;
+
+        g *=
+          brightness;
+
+        b *=
+          brightness;
+      }
+
+      else {
+
+        /*
+          FLOOR.
+
+          Darken with distance from the horizon.
+        */
+
+        const floorDarkening =
+          clamp(
+            0.55 +
+            (
+              sampleY /
+              height
+            ) *
+            0.30,
+            0.45,
+            0.85
+          );
+
+
+        r *=
+          floorDarkening;
+
+        g *=
+          floorDarkening;
+
+        b *=
+          floorDarkening;
+      }
+
+
+      /*
+        Captured warmth / coolness is preserved naturally by RGB,
+        but we add a tiny global correction derived from the scan.
+      */
+
+      const warmth =
+        clamp(
+          lighting.warmth,
+          -0.2,
+          0.2
+        );
+
+
+      r *=
+        1 +
+        warmth *
+        0.08;
+
+
+      b *=
+        1 -
+        warmth *
+        0.08;
+
+
+      ctx.fillStyle =
+        `rgb(
+          ${Math.round(clamp(r, 0, 255))},
+          ${Math.round(clamp(g, 0, 255))},
+          ${Math.round(clamp(b, 0, 255))}
+        )`;
+
+
+      ctx.fillRect(
+        x,
+        y,
+        columnWidth +
+        1,
+        segmentHeight +
+        1
+      );
+    }
   }
 
 
@@ -2747,22 +5223,19 @@ function renderGame() {
 
 
 // ==============================================================
-// GAME MINIMAP
+// GAME MINI MAP
 // ==============================================================
 
 function drawGameMiniMap() {
 
-  const size =
-    108;
+  const centerX =
+    67;
 
-  const cx =
-    68;
-
-  const cy =
+  const centerY =
     88;
 
   const radius =
-    54;
+    53;
 
 
   ctx.fillStyle =
@@ -2772,8 +5245,8 @@ function drawGameMiniMap() {
   ctx.beginPath();
 
   ctx.arc(
-    cx,
-    cy,
+    centerX,
+    centerY,
     radius,
     0,
     TAU
@@ -2783,7 +5256,7 @@ function drawGameMiniMap() {
 
 
   ctx.strokeStyle =
-    "rgba(255,255,255,0.75)";
+    "rgba(255,255,255,0.76)";
 
   ctx.lineWidth =
     1;
@@ -2799,34 +5272,44 @@ function drawGameMiniMap() {
   ) {
 
     const bin =
-      i % MAP_BINS;
+      i %
+      MAP_BINS;
+
 
     const angle =
-      binToAngle(bin);
-
-    const distance =
-      radialDepth[bin];
+      binToAngle(
+        bin
+      );
 
 
     const r =
-      distance /
+      wallDepth[
+        bin
+      ] /
       MAX_WALL_DISTANCE *
       radius *
       0.82;
 
 
     const x =
-      cx +
-      Math.sin(angle) *
+      centerX +
+      Math.sin(
+        angle
+      ) *
       r;
+
 
     const y =
-      cy -
-      Math.cos(angle) *
+      centerY -
+      Math.cos(
+        angle
+      ) *
       r;
 
 
-    if (i === 0) {
+    if (
+      i === 0
+    ) {
 
       ctx.moveTo(
         x,
@@ -2847,23 +5330,20 @@ function drawGameMiniMap() {
   ctx.stroke();
 
 
-  /*
-    Player position.
-  */
-
   const scale =
     radius *
     0.82 /
     MAX_WALL_DISTANCE;
 
 
-  const px =
-    cx +
+  const playerX =
+    centerX +
     player.x *
     scale;
 
-  const py =
-    cy -
+
+  const playerY =
+    centerY -
     player.z *
     scale;
 
@@ -2875,8 +5355,8 @@ function drawGameMiniMap() {
   ctx.beginPath();
 
   ctx.arc(
-    px,
-    py,
+    playerX,
+    playerY,
     4,
     0,
     TAU
@@ -2885,28 +5365,68 @@ function drawGameMiniMap() {
   ctx.fill();
 
 
-  /*
-    Facing direction.
-  */
+  ctx.strokeStyle =
+    "white";
+
 
   ctx.beginPath();
 
   ctx.moveTo(
-    px,
-    py
+    playerX,
+    playerY
   );
+
 
   ctx.lineTo(
-    px +
+    playerX +
     Math.sin(
       player.yaw
-    ) * 15,
+    ) *
+    16,
 
-    py -
+    playerY -
     Math.cos(
       player.yaw
-    ) * 15
+    ) *
+    16
   );
+
+
+  ctx.stroke();
+
+
+  /*
+    Light direction marker.
+  */
+
+  ctx.strokeStyle =
+    "rgba(255,255,190,0.8)";
+
+
+  ctx.beginPath();
+
+  ctx.moveTo(
+    centerX,
+    centerY
+  );
+
+
+  ctx.lineTo(
+    centerX +
+    Math.sin(
+      lighting.brightestYaw
+    ) *
+    radius *
+    0.7,
+
+    centerY -
+    Math.cos(
+      lighting.brightestYaw
+    ) *
+    radius *
+    0.7
+  );
+
 
   ctx.stroke();
 }
@@ -2922,6 +5442,7 @@ function drawCrosshair() {
     window.innerWidth /
     2;
 
+
   const y =
     window.innerHeight /
     2;
@@ -2936,10 +5457,12 @@ function drawCrosshair() {
 
   ctx.beginPath();
 
+
   ctx.moveTo(
     x - 5,
     y
   );
+
 
   ctx.lineTo(
     x + 5,
@@ -2951,6 +5474,7 @@ function drawCrosshair() {
     x,
     y - 5
   );
+
 
   ctx.lineTo(
     x,
@@ -2966,13 +5490,12 @@ function drawCrosshair() {
 // JOYSTICKS
 // ==============================================================
 
-let joystickLayer =
-  null;
-
-
 function createJoysticks() {
 
-  if (joystickLayer) {
+  if (
+    joystickLayer
+  ) {
+
     return;
   }
 
@@ -2983,23 +5506,31 @@ function createJoysticks() {
     );
 
 
-  joystickLayer.style.position =
-    "fixed";
+  Object.assign(
+    joystickLayer.style,
+    {
 
-  joystickLayer.style.inset =
-    "0";
+      position:
+        "fixed",
 
-  joystickLayer.style.pointerEvents =
-    "none";
+      inset:
+        "0",
 
-  joystickLayer.style.zIndex =
-    "999";
+      pointerEvents:
+        "none",
+
+      zIndex:
+        "999"
+
+    }
+  );
 
 
   const left =
     createJoystickElement(
       "left"
     );
+
 
   const right =
     createJoystickElement(
@@ -3023,6 +5554,7 @@ function createJoysticks() {
     moveStick
   );
 
+
   setupJoystick(
     right,
     lookStick
@@ -3038,10 +5570,6 @@ function createJoystickElement(
     document.createElement(
       "div"
     );
-
-
-  base.className =
-    "virtualJoystick";
 
 
   Object.assign(
@@ -3089,7 +5617,8 @@ function createJoystickElement(
 
 
   if (
-    side === "left"
+    side ===
+    "left"
   ) {
 
     base.style.left =
@@ -3107,10 +5636,6 @@ function createJoystickElement(
     document.createElement(
       "div"
     );
-
-
-  knob.className =
-    "joystickKnob";
 
 
   Object.assign(
@@ -3136,7 +5661,7 @@ function createJoystickElement(
         "50%",
 
       background:
-        "rgba(255,255,255,.65)",
+        "rgba(255,255,255,.66)",
 
       boxShadow:
         "0 2px 14px rgba(0,0,0,.25)",
@@ -3163,9 +5688,7 @@ function setupJoystick(
 ) {
 
   const knob =
-    element.querySelector(
-      ".joystickKnob"
-    );
+    element.firstElementChild;
 
 
   function update(
@@ -3177,12 +5700,13 @@ function setupJoystick(
       element.getBoundingClientRect();
 
 
-    const cx =
+    const centerX =
       rect.left +
       rect.width /
       2;
 
-    const cy =
+
+    const centerY =
       rect.top +
       rect.height /
       2;
@@ -3190,11 +5714,12 @@ function setupJoystick(
 
     let dx =
       clientX -
-      cx;
+      centerX;
+
 
     let dy =
       clientY -
-      cy;
+      centerY;
 
 
     const max =
@@ -3204,19 +5729,23 @@ function setupJoystick(
 
     const length =
       Math.sqrt(
-        dx * dx +
-        dy * dy
+        dx *
+        dx +
+        dy *
+        dy
       );
 
 
     if (
-      length > max
+      length >
+      max
     ) {
 
       dx =
         dx /
         length *
         max;
+
 
       dy =
         dy /
@@ -3228,6 +5757,7 @@ function setupJoystick(
     state.x =
       dx /
       max;
+
 
     state.y =
       dy /
@@ -3265,6 +5795,7 @@ function setupJoystick(
 
       state.active =
         true;
+
 
       state.pointerId =
         event.pointerId;
@@ -3328,30 +5859,50 @@ function setupJoystick(
 
 
 // ==============================================================
-// DEBUG
+// DEBUG INFO
 // ==============================================================
 
 function updateDebug() {
 
-  if (!debug) {
+  if (
+    !debug
+  ) {
+
     return;
   }
 
 
   debug.textContent =
-`mode: ${playing ? "PLAY" : scanning ? "SCAN" : "IDLE"}
-tracked features: ${trackedPoints.length}
-coverage: ${coveragePercent()}%
+`mode: ${
+  playing
+    ? "PLAY"
+    : scanning
+      ? "SCAN"
+      : "IDLE"
+}
 
-orientation:
-alpha ${orientation.alpha.toFixed(1)}
-beta  ${orientation.beta.toFixed(1)}
-gamma ${orientation.gamma.toFixed(1)}
+camera:
+${cameraStream ? "ACTIVE" : "OFF"}
+
+tracked:
+${trackedPoints.length}
+
+coverage:
+${coveragePercent()}%
+
+keyframes:
+${keyframes.length}
+
+lighting:
+brightness ${lighting.averageBrightness.toFixed(2)}
+warmth ${lighting.warmth.toFixed(2)}
+bright yaw ${(lighting.brightestYaw / DEG).toFixed(0)}°
 
 player:
 x ${player.x.toFixed(2)}
 z ${player.z.toFixed(2)}
-yaw ${(player.yaw / DEG).toFixed(0)}°`;
+yaw ${(player.yaw / DEG).toFixed(0)}°
+pitch ${(player.pitch / DEG).toFixed(0)}°`;
 }
 
 
@@ -3361,35 +5912,39 @@ yaw ${(player.yaw / DEG).toFixed(0)}°`;
 
 function startMainLoop() {
 
-  if (animationFrame) {
+  if (
+    animationFrame
+  ) {
+
     return;
   }
 
 
-  function frame(now) {
+  function frame(
+    now
+  ) {
 
-    const dt =
+    const deltaTime =
       Math.min(
         (
           now -
-          lastTime
+          lastFrameTime
         ) /
         1000,
-
         0.05
       );
 
 
-    lastTime =
+    lastFrameTime =
       now;
 
 
-    if (scanning) {
+    if (
+      scanning
+    ) {
 
       /*
-        Run computer vision about 6 times / second.
-
-        Raycasting/rendering remains much smoother.
+        Computer vision ~6 Hz.
       */
 
       if (
@@ -3405,6 +5960,11 @@ function startMainLoop() {
       }
 
 
+      captureKeyframe(
+        now
+      );
+
+
       drawScanView();
 
 
@@ -3417,16 +5977,19 @@ function startMainLoop() {
 
 
       setStatus(
-        `Scanning — ${coverage}% room coverage`
+        `Scanning locally — ${coverage}% horizontal coverage`
       );
     }
 
 
-    else if (playing) {
+    else if (
+      playing
+    ) {
 
       updatePlayer(
-        dt
+        deltaTime
       );
+
 
       renderGame();
     }
@@ -3450,7 +6013,7 @@ function startMainLoop() {
 
 
 // ==============================================================
-// CLEAR / RESTART
+// RESET / NEW SCAN
 // ==============================================================
 
 function clearEverything() {
@@ -3462,17 +6025,10 @@ function clearEverything() {
     false;
 
 
-  resetMap();
+  stopCameraCompletely();
 
 
-  previousGray =
-    null;
-
-  previousFeatures =
-    [];
-
-  trackedPoints =
-    [];
+  resetRoom();
 
 
   player.x =
@@ -3481,9 +6037,46 @@ function clearEverything() {
   player.z =
     0;
 
+  player.yaw =
+    0;
 
-  video.style.display =
-    "block";
+  player.pitch =
+    0;
+
+
+  if (
+    joystickLayer
+  ) {
+
+    joystickLayer.remove();
+
+    joystickLayer =
+      null;
+  }
+
+
+  moveStick.x =
+    0;
+
+  moveStick.y =
+    0;
+
+  lookStick.x =
+    0;
+
+  lookStick.y =
+    0;
+
+
+  if (
+    playButton
+  ) {
+
+    playButton.remove();
+
+    playButton =
+      null;
+  }
 
 
   ctx.clearRect(
@@ -3494,46 +6087,50 @@ function clearEverything() {
   );
 
 
-  if (joystickLayer) {
-
-    joystickLayer.remove();
-
-    joystickLayer =
-      null;
-  }
-
-
-  if (playButton) {
-
-    playButton.remove();
-
-    playButton =
-      null;
-  }
+  startCameraButton
+    .classList
+    .remove(
+      "hidden"
+    );
 
 
   startScanButton
     .classList
-    .remove("hidden");
+    .add(
+      "hidden"
+    );
+
+
+  startScanButton.disabled =
+    true;
+
 
   finishScanButton
     .classList
-    .add("hidden");
+    .add(
+      "hidden"
+    );
+
 
   clearButton
     .classList
-    .add("hidden");
+    .add(
+      "hidden"
+    );
+
 
   centerMessage
     .classList
-    .remove("hidden");
+    .remove(
+      "hidden"
+    );
 
 
   centerMessage.innerHTML =
     `
-    <h1>Ready to Scan</h1>
+    <h1>Scan a Room</h1>
     <p>
-      Tap Start Scan and slowly look around the room.
+      Tap Start Camera to begin a new private local scan.
     </p>
     `;
 
@@ -3541,12 +6138,13 @@ function clearEverything() {
   progress.style.display =
     "none";
 
+
   progressFill.style.width =
     "0%";
 
 
   setStatus(
-    "Ready."
+    "Cleared — camera OFF"
   );
 }
 
@@ -3580,7 +6178,7 @@ clearButton.addEventListener(
 
 
 // ==============================================================
-// PREVENT LONG-PRESS UI DURING GAME
+// PREVENT LONG-PRESS / CONTEXT MENU
 // ==============================================================
 
 document.addEventListener(
@@ -3593,7 +6191,7 @@ document.addEventListener(
 
 
 // ==============================================================
-// INITIAL STATUS
+// INITIAL UI
 // ==============================================================
 
 setStatus(
